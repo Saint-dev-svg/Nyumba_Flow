@@ -5,7 +5,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from flask_jwt_extended import jwt_required
 from sqlalchemy import func, text
 
 from authorization import get_current_landlord_id
@@ -463,12 +463,9 @@ def financial_report():
 @jwt_required()
 def arrears_report():
     """Return overdue invoice balances for the authenticated landlord."""
-    landlord_id = get_jwt_identity()
-
-    try:
-        landlord_id = int(landlord_id)
-    except (TypeError, ValueError):
-        return jsonify({"error": "Invalid authenticated user."}), 401
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
 
     raw_property_id = request.args.get("property_id")
     property_id = None

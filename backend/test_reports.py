@@ -17,6 +17,7 @@ from models import (
     PaymentAllocation,
     Property,
     PropertyUtilitySettings,
+    Subscription,
     Tenant,
     Unit,
     User,
@@ -515,3 +516,101 @@ def test_arrears_report_enforces_landlord_isolation_and_property_filter(
         assert data["summary"]["total_overdue"] == "30000.00"
         assert data["summary"]["overdue_invoice_count"] == 1
         assert data["invoices"][0]["property_id"] == foreign_lease.unit.property_id
+
+
+def _manager(records, landlord_id, *, is_active=True, token_version=0):
+    manager = User(
+        full_name="Arrears Manager",
+        email=f"{uuid.uuid4().hex}@example.test",
+        role="manager",
+        landlord_id=landlord_id,
+        is_active=is_active,
+        token_version=token_version,
+    )
+    manager.set_password("Report-Test-Password-123!")
+    db.session.add(manager)
+    db.session.flush()
+    records["users"].append(manager.id)
+    db.session.commit()
+    return manager
+
+
+def _overdue_invoice(owner_id, name, records, amount="1000.00"):
+    property_obj, tenant, lease = _lease(owner_id, name, records)
+    invoice, charge = _invoice(
+        lease, "rent", "issued", datetime.now(timezone.utc), Decimal(amount), records,
+    )
+    _set_invoice_due_date(invoice, datetime.now(BUSINESS_TIMEZONE).date() - timedelta(days=10))
+    db.session.commit()
+    return property_obj, invoice
+
+
+def test_arrears_landlord_accesses_own_report(app, report_records):
+    with app.app_context():
+        landlord = _landlord("arrears_auth_landlord", report_records)
+        _overdue_invoice(landlord.id, "arrears_auth_landlord", report_records)
+        headers = _auth_header(landlord.id)
+    response = app.test_client().get("/api/reports/arrears", headers=headers)
+    assert response.status_code == 200
+    assert response.get_json()["summary"]["total_overdue"] == "1000.00"
+
+
+def test_arrears_manager_sees_landlord_scope_only(app, report_records):
+    with app.app_context():
+        landlord_a = _landlord("arrears_mgr_a", report_records)
+        landlord_b = _landlord("arrears_mgr_b", report_records)
+        property_a, _ = _overdue_invoice(landlord_a.id, "arrears_mgr_a", report_records, "1000.00")
+        property_b, _ = _overdue_invoice(landlord_b.id, "arrears_mgr_b", report_records, "2000.00")
+        manager = _manager(report_records, landlord_a.id)
+        headers = _auth_header(manager.id)
+        property_a_id, property_b_id = property_a.id, property_b.id
+
+    client = app.test_client()
+    response = client.get("/api/reports/arrears", headers=headers)
+    assert response.status_code == 200
+    # Manager sees landlord A's arrears only — never landlord B's.
+    assert response.get_json()["summary"]["total_overdue"] == "1000.00"
+
+    own = client.get(f"/api/reports/arrears?property_id={property_a_id}", headers=headers)
+    assert own.status_code == 200
+
+    foreign = client.get(f"/api/reports/arrears?property_id={property_b_id}", headers=headers)
+    assert foreign.status_code == 404
+
+
+def test_arrears_inactive_and_revoked_accounts_denied(app, report_records):
+    with app.app_context():
+        landlord = _landlord("arrears_revoked", report_records)
+        _overdue_invoice(landlord.id, "arrears_revoked", report_records)
+        inactive_manager = _manager(report_records, landlord.id, is_active=False)
+        inactive_headers = _auth_header(inactive_manager.id)
+
+        # Token issued at token_version 0, later revoked by bumping the version.
+        revoked_token = create_access_token(
+            identity=str(landlord.id), additional_claims={"tv": 0}
+        )
+        landlord.token_version = 1
+        db.session.commit()
+        revoked_headers = {"Authorization": f"Bearer {revoked_token}"}
+
+    client = app.test_client()
+    assert client.get("/api/reports/arrears", headers=inactive_headers).status_code == 403
+    assert client.get("/api/reports/arrears", headers=revoked_headers).status_code == 403
+
+
+def test_arrears_subscription_restriction_matches_financial(app, report_records):
+    with app.app_context():
+        landlord = _landlord("arrears_sub_blocked", report_records)
+        _overdue_invoice(landlord.id, "arrears_sub_blocked", report_records)
+        db.session.add(Subscription(landlord_id=landlord.id, status="cancelled", price_per_unit=Decimal("50.00")))
+        manager = _manager(report_records, landlord.id)
+        db.session.commit()
+        landlord_headers = _auth_header(landlord.id)
+        manager_headers = _auth_header(manager.id)
+
+    client = app.test_client()
+    for headers in (landlord_headers, manager_headers):
+        assert client.get("/api/reports/arrears", headers=headers).status_code == 403
+        assert client.get(
+            "/api/reports/financial?month=2026-12", headers=headers
+        ).status_code == 403
