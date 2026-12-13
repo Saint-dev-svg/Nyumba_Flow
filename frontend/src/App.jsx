@@ -3,6 +3,9 @@ import { AuthProvider } from './auth/AuthContext.jsx'
 import { useAuth } from './auth/useAuth.js'
 import { apiRequest } from './api/client.js'
 import BillingSettingsPage from './BillingSettingsPage.jsx'
+import OperationsPage from './OperationsPage.jsx'
+import SubscriptionPage from './SubscriptionPage.jsx'
+import TenantPortal from './TenantPortal.jsx'
 import MonthlyBillingPage, {
   useInvoiceWorkspaceData,
 } from './components/MonthlyBillingPage.jsx'
@@ -161,6 +164,8 @@ const navigationItems = [
   'Other Invoices',
   'Payments',
   'M-Pesa Transactions Inbox',
+  'Operations',
+  'Subscription',
 ]
 
 function PropertyOverview({ refreshKey }) {
@@ -4123,6 +4128,10 @@ function DashboardShell({ user }) {
             <PaymentsPage />
           ) : page === 'M-Pesa Transactions Inbox' ? (
             <MpesaTransactionsPage />
+          ) : page === 'Operations' ? (
+            <OperationsPage />
+          ) : page === 'Subscription' ? (
+            <SubscriptionPage />
           ) : (
             null
           )}
@@ -4134,6 +4143,10 @@ function DashboardShell({ user }) {
 
 function AuthenticatedApp() {
   const { user } = useAuth()
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('token') && window.location.pathname.includes('tenant-portal')) {
+    return <TenantPortal />
+  }
   return user ? <DashboardShell user={user} /> : <LoginScreen />
 }
 

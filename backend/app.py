@@ -18,7 +18,10 @@ from reports import reports_bp
 from tenants import tenants_bp
 from units import units_bp
 from billing_settings import billing_settings_bp
+from billing import billing_bp
 from messaging import messaging_bp
+from operations import operations_bp
+from tenant_portal import tenant_portal_bp
 from utility_billing import utility_billing_bp
 
 load_dotenv()
@@ -83,6 +86,9 @@ def create_app(test_config=None):
     app.register_blueprint(utility_billing_bp)
     app.register_blueprint(billing_settings_bp)
     app.register_blueprint(messaging_bp)
+    app.register_blueprint(tenant_portal_bp)
+    app.register_blueprint(operations_bp)
+    app.register_blueprint(billing_bp)
     @app.get("/api/health")
     def health_check():
         return jsonify({

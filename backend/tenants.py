@@ -94,8 +94,10 @@ def _validate_fields(data, *, partial=False):
     return values, None
 
 
-def _email_in_use(email, *, excluding_tenant_id=None):
+def _email_in_use(email, *, owner_id=None, excluding_tenant_id=None):
     query = Tenant.query.filter(func.lower(Tenant.email) == email)
+    if owner_id is not None:
+        query = query.filter(Tenant.owner_id == owner_id)
     if excluding_tenant_id is not None:
         query = query.filter(Tenant.id != excluding_tenant_id)
     return db.session.query(query.exists()).scalar()
@@ -399,7 +401,7 @@ def create_tenant():
     values, error = _validate_fields(request.get_json(silent=True))
     if error:
         return jsonify({"error": error}), 400
-    if _email_in_use(values["email"]):
+    if _email_in_use(values["email"], owner_id=landlord_id):
         return jsonify({"error": "A tenant with this email already exists."}), 409
 
     tenant = Tenant(owner_id=landlord_id, **values)
@@ -462,7 +464,7 @@ def update_tenant(tenant_id):
     values, error = _validate_fields(request.get_json(silent=True), partial=True)
     if error:
         return jsonify({"error": error}), 400
-    if "email" in values and _email_in_use(values["email"], excluding_tenant_id=tenant.id):
+    if "email" in values and _email_in_use(values["email"], owner_id=landlord_id, excluding_tenant_id=tenant.id):
         return jsonify({"error": "A tenant with this email already exists."}), 409
 
     for field, value in values.items():

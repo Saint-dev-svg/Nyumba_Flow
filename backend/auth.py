@@ -160,7 +160,7 @@ def login():
         func.lower(User.email) == email
     ).first()
 
-    if user is None or not user.check_password(password):
+    if user is None or not user.check_password(password) or getattr(user, "is_active", True) is False:
         return jsonify(
             {
                 "error": "Invalid email or password!"
@@ -283,3 +283,69 @@ def get_current_user():
             "role": user.role,
         }
     }), 200
+
+
+def _manager_dict(user):
+    return {
+        "id": user.id, "full_name": user.full_name, "email": user.email,
+        "role": user.role, "landlord_id": user.landlord_id,
+        "is_active": bool(getattr(user, "is_active", True)),
+    }
+
+
+@auth_bp.post("/managers")
+@jwt_required()
+def create_manager():
+    """Landlord provisions a manager scoped to their own portfolio."""
+    from authorization import require_landlord_account
+    landlord_id = require_landlord_account()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    data = request.get_json(silent=True) or {}
+    full_name, email, password = data.get("full_name"), data.get("email"), data.get("password")
+    if not all(isinstance(v, str) for v in (full_name, email, password)):
+        return jsonify({"error": "full_name, email and password must be strings."}), 400
+    email = email.strip().lower()
+    if not full_name.strip() or len(full_name.strip()) > 120 or "@" not in email or len(email) > 255:
+        return jsonify({"error": "A valid full name and email are required!"}), 400
+    if len(password) < 12 or len(password) > 128:
+        return jsonify({"error": "Password must be between 12 and 128 characters."}), 400
+    if db.session.query(User.id).filter(func.lower(User.email) == email).first():
+        return jsonify({"error": "An account with this email already exists!"}), 409
+    manager = User(full_name=full_name.strip(), email=email, role="manager", landlord_id=landlord_id)
+    manager.set_password(password)
+    db.session.add(manager)
+    db.session.commit()
+    return jsonify({"manager": _manager_dict(manager)}), 201
+
+
+@auth_bp.get("/managers")
+@jwt_required()
+def list_managers():
+    from authorization import require_landlord_account
+    landlord_id = require_landlord_account()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    managers = User.query.filter_by(role="manager", landlord_id=landlord_id).order_by(User.id).all()
+    return jsonify({"managers": [_manager_dict(m) for m in managers], "count": len(managers)}), 200
+
+
+@auth_bp.patch("/managers/<int:manager_id>")
+@jwt_required()
+def update_manager(manager_id):
+    from authorization import require_landlord_account
+    landlord_id = require_landlord_account()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    manager = User.query.filter_by(id=manager_id, role="manager", landlord_id=landlord_id).first()
+    if manager is None:
+        return jsonify({"error": "Manager not found."}), 404
+    data = request.get_json(silent=True) or {}
+    if "is_active" in data:
+        if not isinstance(data["is_active"], bool):
+            return jsonify({"error": "is_active must be a boolean."}), 400
+        manager.is_active = data["is_active"]
+        if not data["is_active"]:
+            manager.token_version = int(getattr(manager, "token_version", 0) or 0) + 1
+    db.session.commit()
+    return jsonify({"manager": _manager_dict(manager)}), 200

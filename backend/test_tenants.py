@@ -181,7 +181,10 @@ def test_register_tenant_validates_payload(app, cleanup_records, payload):
     assert response.status_code == 400
 
 
-def test_duplicate_tenant_email_returns_conflict_across_landlords(app, cleanup_records):
+def test_duplicate_tenant_email_conflicts_only_within_same_landlord(app, cleanup_records):
+    # Phase 2.5: same person may rent from several landlords; uniqueness is
+    # scoped per landlord, so cross-landlord duplicates are allowed while
+    # same-landlord duplicates (any case) still conflict.
     first_email = unique_email("landlord.one")
     second_email = unique_email("landlord.two")
     tenant_email = unique_email("duplicate.tenant")
@@ -200,11 +203,17 @@ def test_duplicate_tenant_email_returns_conflict_across_landlords(app, cleanup_r
         first_response = client.post(
             "/api/tenants", json=payload, headers=first_headers
         )
-        duplicate_response = client.post(
+        # Different landlord: same email is a different tenant relationship.
+        other_landlord_response = client.post(
             "/api/tenants", json=duplicate_payload, headers=second_headers
+        )
+        # Same landlord: duplicate (case-insensitive) still conflicts.
+        duplicate_response = client.post(
+            "/api/tenants", json=duplicate_payload, headers=first_headers
         )
 
     assert first_response.status_code == 201
+    assert other_landlord_response.status_code == 201
     assert duplicate_response.status_code == 409
 
 

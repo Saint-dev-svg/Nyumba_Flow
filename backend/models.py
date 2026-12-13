@@ -17,6 +17,9 @@ class User(db.Model):
     # Bumped on logout / password change / reset to revoke all JWTs
     # carrying an older `tv` claim (refresh tokens included).
     token_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    # For role='manager': the landlord whose portfolio this manager may access.
+    landlord_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    is_active = db.Column(db.Boolean, nullable=False, default=True, server_default="true")
     created_at = db.Column(db.DateTime(timezone = True), nullable = False, default = lambda: datetime.now(timezone.utc),)
     tenants = db.relationship("Tenant", back_populates = "owner", cascade = "all, delete-orphan",)
     
@@ -224,7 +227,7 @@ class Tenant(db.Model):
     id = db.Column(db.Integer, primary_key = True)
     owner_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete = "CASCADE"), nullable = False, index = True,)
     full_name = db.Column(db.String(120), nullable = False)
-    email = db.Column(db.String(255), unique = True, nullable = False, index = True)
+    email = db.Column(db.String(255), nullable = False, index = True)
     phone_number = db.Column(db.String(30), nullable = True, index = True)
     whatsapp_enabled = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
     messaging_opt_out = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
@@ -234,6 +237,11 @@ class Tenant(db.Model):
     leases = db.relationship("Lease", back_populates = "tenant")
     payments = db.relationship("Payment", back_populates="tenant")
     owner = db.relationship("User", back_populates = "tenants")
+
+    # Same person may rent from several landlords: uniqueness is per-owner.
+    __table_args__ = (
+        UniqueConstraint("owner_id", "email", name="uq_tenant_owner_email"),
+    )
     
 class Lease(db.Model):
     __tablename__ = "leases"
@@ -864,3 +872,125 @@ def record_audit(landlord_id, actor_user_id, action, entity_type=None, entity_id
         entity_id=entity_id,
         details=details,
     ))
+
+
+class TenantAccessToken(db.Model):
+    """Single-purpose magic-link token for the tenant portal (stored hashed)."""
+
+    __tablename__ = "tenant_access_tokens"
+
+    id = db.Column(db.Integer, primary_key=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, index=True)
+    landlord_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = db.Column(db.String(64), nullable=False, unique=True, index=True)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    revoked_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    last_used_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    tenant = db.relationship("Tenant")
+
+
+class Deposit(db.Model):
+    __tablename__ = "deposits"
+
+    id = db.Column(db.Integer, primary_key=True)
+    lease_id = db.Column(db.Integer, db.ForeignKey("leases.id", ondelete="RESTRICT"), nullable=False, index=True)
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="held")
+    received_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    resolved_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    notes = db.Column(db.String(255), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    lease = db.relationship("Lease")
+
+    __table_args__ = (
+        CheckConstraint("amount > 0", name="ck_deposit_amount_positive"),
+        CheckConstraint("status IN ('held', 'applied', 'refunded')", name="ck_deposit_status"),
+    )
+
+
+class Expense(db.Model):
+    __tablename__ = "expenses"
+
+    id = db.Column(db.Integer, primary_key=True)
+    property_id = db.Column(db.Integer, db.ForeignKey("properties.id", ondelete="RESTRICT"), nullable=False, index=True)
+    category = db.Column(db.String(50), nullable=False)
+    description = db.Column(db.String(255), nullable=True)
+    amount = db.Column(db.Numeric(12, 2), nullable=False)
+    incurred_on = db.Column(db.Date, nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    property = db.relationship("Property")
+
+    __table_args__ = (CheckConstraint("amount >= 0", name="ck_expense_amount_nonnegative"),)
+
+
+class MaintenanceRequest(db.Model):
+    __tablename__ = "maintenance_requests"
+
+    id = db.Column(db.Integer, primary_key=True)
+    property_id = db.Column(db.Integer, db.ForeignKey("properties.id", ondelete="RESTRICT"), nullable=False, index=True)
+    unit_id = db.Column(db.Integer, db.ForeignKey("units.id", ondelete="RESTRICT"), nullable=True, index=True)
+    tenant_id = db.Column(db.Integer, db.ForeignKey("tenants.id", ondelete="RESTRICT"), nullable=True, index=True)
+    title = db.Column(db.String(150), nullable=False)
+    description = db.Column(db.Text, nullable=True)
+    priority = db.Column(db.String(20), nullable=False, default="normal")
+    status = db.Column(db.String(20), nullable=False, default="open")
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    resolved_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    property = db.relationship("Property")
+    unit = db.relationship("Unit")
+    tenant = db.relationship("Tenant")
+
+    __table_args__ = (
+        CheckConstraint("priority IN ('low', 'normal', 'high', 'urgent')", name="ck_maintenance_priority"),
+        CheckConstraint("status IN ('open', 'in_progress', 'done', 'cancelled')", name="ck_maintenance_status"),
+    )
+
+
+class Subscription(db.Model):
+    """NyumbaFlow's own per-unit subscription for one landlord."""
+
+    __tablename__ = "subscriptions"
+
+    id = db.Column(db.Integer, primary_key=True)
+    landlord_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    status = db.Column(db.String(20), nullable=False, default="trial")
+    price_per_unit = db.Column(db.Numeric(12, 2), nullable=False, default=50)
+    trial_ends_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    current_period_end = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        CheckConstraint("status IN ('trial', 'active', 'past_due', 'cancelled')", name="ck_subscription_status"),
+        CheckConstraint("price_per_unit >= 0", name="ck_subscription_price_nonnegative"),
+    )
+
+
+class SubscriptionInvoice(db.Model):
+    __tablename__ = "subscription_invoices"
+
+    id = db.Column(db.Integer, primary_key=True)
+    subscription_id = db.Column(db.Integer, db.ForeignKey("subscriptions.id", ondelete="CASCADE"), nullable=False, index=True)
+    period_start = db.Column(db.Date, nullable=False)
+    period_end = db.Column(db.Date, nullable=False)
+    units_billed = db.Column(db.Integer, nullable=False)
+    amount_due = db.Column(db.Numeric(12, 2), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="open")
+    due_date = db.Column(db.Date, nullable=False)
+    paid_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    reference = db.Column(db.String(100), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    subscription = db.relationship("Subscription")
+
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "period_start", "period_end", name="uq_subscription_invoice_period"),
+        CheckConstraint("status IN ('open', 'paid', 'void')", name="ck_subscription_invoice_status"),
+        CheckConstraint("amount_due >= 0", name="ck_subscription_invoice_amount_nonnegative"),
+        CheckConstraint("units_billed >= 0", name="ck_subscription_invoice_units_nonnegative"),
+    )
