@@ -47,6 +47,7 @@ def create_app(test_config=None):
     app.config.setdefault("MPESA_ALLOW_UNVERIFIED_CALLBACKS", os.getenv("MPESA_ALLOW_UNVERIFIED_CALLBACKS", "").lower() in {"1", "true", "yes"})
     app.config.setdefault("DARAJA_CALLBACK_IP_ALLOWLIST", os.getenv("DARAJA_CALLBACK_IP_ALLOWLIST", ""))
     app.config.setdefault("DARAJA_CALLBACK_SHARED_SECRET", os.getenv("DARAJA_CALLBACK_SHARED_SECRET", ""))
+    app.config.setdefault("DARAJA_TRUSTED_PROXY_IPS", os.getenv("DARAJA_TRUSTED_PROXY_IPS", ""))
     # CORS only for deployed frontend origin(s); unset = no cross-origin allowed
     cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
     if cors_origins:
@@ -70,6 +71,14 @@ def create_app(test_config=None):
 
     if not app.config.get("JWT_SECRET_KEY"):
         raise RuntimeError("JWT_SECRET_KEY must be set in the environment or app config.")
+
+    # Fail closed: unverified Daraja callbacks must never be enabled
+    # outside testing (test_config sets TESTING=True explicitly).
+    if app.config.get("MPESA_ALLOW_UNVERIFIED_CALLBACKS") and not app.config.get("TESTING"):
+        raise RuntimeError(
+            "MPESA_ALLOW_UNVERIFIED_CALLBACKS must not be enabled outside testing; "
+            "configure DARAJA_CALLBACK_IP_ALLOWLIST and/or DARAJA_CALLBACK_SHARED_SECRET instead."
+        )
 
     db.init_app(app)
     jwt = JWTManager(app)

@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from uuid import uuid4
@@ -214,15 +215,55 @@ def paybill_account_reference(unit):
     return unit.unit_number if unit else None
 
 
+def _parse_ip_list(raw):
+    """Parse a comma-separated IP list; return None if any entry is malformed."""
+    addresses = []
+    for part in str(raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            addresses.append(ipaddress.ip_address(part))
+        except ValueError:
+            return None
+    return addresses
+
+
 def _callback_is_verified():
-    allowlist = [ip.strip() for ip in str(current_app.config.get("DARAJA_CALLBACK_IP_ALLOWLIST") or "").split(",") if ip.strip()]
+    """Verify a Daraja callback source.
+
+    Factors (AND semantics when both are configured):
+    - IP allowlist: the client IP must be allowlisted. The client IP is
+      the immediate peer, UNLESS that peer is an explicitly trusted proxy
+      (DARAJA_TRUSTED_PROXY_IPS), in which case the LAST X-Forwarded-For
+      entry (appended by our nginx, frontend/nginx.conf) is the client.
+      Client-supplied earlier hops are never trusted. Malformed
+      addresses anywhere fail closed.
+    - Shared secret header, compared in constant time.
+    With neither factor configured, only the (test-only) explicit
+    MPESA_ALLOW_UNVERIFIED_CALLBACKS escape hatch applies.
+    """
+    allowlist = _parse_ip_list(current_app.config.get("DARAJA_CALLBACK_IP_ALLOWLIST"))
+    trusted_proxies = _parse_ip_list(current_app.config.get("DARAJA_TRUSTED_PROXY_IPS"))
     secret = current_app.config.get("DARAJA_CALLBACK_SHARED_SECRET") or current_app.config.get("MPESA_CALLBACK_SHARED_SECRET")
+    if allowlist is None or trusted_proxies is None:
+        return False  # malformed server configuration: fail closed
     if not allowlist and not secret:
         return bool(current_app.config.get("MPESA_ALLOW_UNVERIFIED_CALLBACKS", False))
     if allowlist:
-        forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        candidates = {request.remote_addr, forwarded} - {None, ""}
-        if not (candidates & set(allowlist)):
+        try:
+            remote = ipaddress.ip_address(request.remote_addr or "")
+        except ValueError:
+            return False
+        client_ip = remote
+        if remote in trusted_proxies:
+            forwarded_header = request.headers.get("X-Forwarded-For") or ""
+            if forwarded_header.strip():
+                forwarded = _parse_ip_list(forwarded_header)
+                if forwarded is None:
+                    return False  # malformed forwarded chain: fail closed
+                client_ip = forwarded[-1]  # last hop appended by trusted proxy
+        if client_ip not in allowlist:
             return False
     if secret:
         provided = request.headers.get("X-Daraja-Callback-Secret", "")
@@ -570,6 +611,8 @@ def register_paybill_urls(property_id, configuration_id):
     "/api/integrations/daraja/c2b/<int:configuration_id>/validation"
 )
 def daraja_c2b_validation(configuration_id):
+    if not _callback_is_verified():
+        return jsonify({"ResultCode": 1, "ResultDesc": "Unverified callback source"}), 403
     configuration = db.session.get(
         PropertyPayBillConfiguration, configuration_id
     )
@@ -588,14 +631,13 @@ def daraja_c2b_validation(configuration_id):
     "/api/integrations/daraja/c2b/<int:configuration_id>/confirmation"
 )
 def daraja_c2b_confirmation(configuration_id):
+    if not _callback_is_verified():
+        return jsonify({"ResultCode": 1, "ResultDesc": "Unverified callback source"}), 403
     configuration = db.session.get(
         PropertyPayBillConfiguration, configuration_id
     )
     if configuration is None:
         return jsonify({"ResultCode": 1, "ResultDesc": "Unknown configuration"}), 404
-
-    if not _callback_is_verified():
-        return jsonify({"ResultCode": 1, "ResultDesc": "Unverified callback source"}), 403
     payload = _callback_payload()
     try:
         _, persistence_result = _persist_callback(configuration, payload, verified=True)
