@@ -1,5 +1,8 @@
+import hashlib
+import hmac
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
@@ -16,11 +19,18 @@ from mpesa_registration import (
     register_c2b_urls,
 )
 from models import (
+    Charge,
+    Invoice,
     Lease,
     MpesaCallbackTransaction,
+    Payment,
+    PaymentAllocation,
+    PaymentAllocationRequest,
     Property,
     PropertyPayBillConfiguration,
+    Receipt,
     Unit,
+    record_audit,
 )
 
 
@@ -73,7 +83,9 @@ def _transaction_dict(transaction):
             else None
         ),
         "processing_status": transaction.processing_status,
-        "verification_status": "unverified",
+        "verification_status": getattr(transaction, "verification_status", "unverified"),
+        "payment_id": transaction.payment_id,
+        "audit_action": transaction.audit_action,
         "property_id": transaction.property_id,
         "property_name": (
             transaction.property.name if transaction.property else None
@@ -197,7 +209,62 @@ def _same_transaction(existing, incoming):
     )
 
 
-def _persist_callback(configuration, payload):
+def paybill_account_reference(unit):
+    """Stable per-lease PayBill reference printed on invoices/statements: the unit number."""
+    return unit.unit_number if unit else None
+
+
+def _callback_is_verified():
+    allowlist = [ip.strip() for ip in str(current_app.config.get("DARAJA_CALLBACK_IP_ALLOWLIST") or "").split(",") if ip.strip()]
+    secret = current_app.config.get("DARAJA_CALLBACK_SHARED_SECRET") or current_app.config.get("MPESA_CALLBACK_SHARED_SECRET")
+    if not allowlist and not secret:
+        return bool(current_app.config.get("MPESA_ALLOW_UNVERIFIED_CALLBACKS", False))
+    if allowlist:
+        forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        candidates = {request.remote_addr, forwarded} - {None, ""}
+        if not (candidates & set(allowlist)):
+            return False
+    if secret:
+        provided = request.headers.get("X-Daraja-Callback-Secret", "")
+        if not hmac.compare_digest(str(provided), str(secret)):
+            return False
+    return True
+
+
+def _open_charges_for_lease(lease_id):
+    invoices = Invoice.query.filter_by(lease_id=lease_id, status="issued").order_by(Invoice.period_start, Invoice.id).all()
+    result = []
+    for invoice in invoices:
+        for charge in sorted(invoice.charges, key=lambda c: c.id):
+            paid = sum((Decimal(a.amount) for a in charge.allocations), Decimal("0.00"))
+            balance = Decimal(charge.amount) - paid
+            if balance > 0:
+                result.append((charge, balance))
+    return result
+
+
+def _create_payment_with_allocations(tenant_id, amount, reference, allocations, idempotency_key, audit=None, transaction=None):
+    """allocations: list[(charge, Decimal)]. Creates Payment+Receipt+allocations+idempotency record in current session (caller commits)."""
+    # tenant full name for receipt
+    from models import Tenant
+    tenant = db.session.get(Tenant, tenant_id)
+    payment = Payment(tenant_id=tenant_id, amount=amount, currency="KES", method="M-pesa", reference=reference)
+    payment.receipt = Receipt(receipt_number=f"NF-{uuid4().hex.upper()}", recipient_name=tenant.full_name, amount=amount, currency="KES")
+    db.session.add(payment); db.session.flush()
+    req_hash = hashlib.sha256(hashlib.sha256(reference.encode()).hexdigest().encode()).hexdigest()
+    for charge, amt in allocations:
+        db.session.add(PaymentAllocation(payment_id=payment.id, charge_id=charge.id, amount=amt))
+    db.session.flush()
+    db.session.add(PaymentAllocationRequest(payment_id=payment.id, idempotency_key=idempotency_key[:128], request_hash=req_hash, response_payload={"payment_id": payment.id, "reference": reference, "amount": str(amount)}))
+    if transaction is not None:
+        transaction.payment_id = payment.id
+        transaction.processing_status = "posted"
+        transaction.audit_action = audit or "auto_post_exact_match"
+        transaction.processed_at = datetime.now(timezone.utc)
+    return payment
+
+
+def _persist_callback(configuration, payload, verified=None):
     errors = []
     if not isinstance(payload, dict):
         payload = {}
@@ -267,6 +334,10 @@ def _persist_callback(configuration, payload):
             else:
                 errors.append("Multiple active leases exist for the referenced unit.")
 
+    if verified is None:
+        verified = _callback_is_verified()
+    if not verified:
+        errors.append("Callback source is not verified.")
     transaction = MpesaCallbackTransaction(
         paybill_configuration_id=configuration.id,
         provider="safaricom",
@@ -278,16 +349,24 @@ def _persist_callback(configuration, payload):
         provider_transaction_at=provider_timestamp,
         provider_metadata=_callback_metadata(payload),
         processing_status="exception",
+        verification_status="verified" if verified else "unverified",
         property_id=property_obj.id,
         unit_id=unit.id if unit else None,
         lease_id=lease.id if lease else None,
         exception_reason=" ".join(dict.fromkeys(errors)) or None,
     )
-    if not errors:
-        transaction.processing_status = "matched"
-
     db.session.add(transaction)
     try:
+        db.session.flush()
+        if not errors:
+            open_charges = _open_charges_for_lease(lease.id)
+            total_open = sum((b for _, b in open_charges), Decimal("0.00"))
+            if open_charges and total_open == amount:
+                _create_payment_with_allocations(lease.tenant_id, amount, transaction_id, open_charges, f"mpesa:{transaction_id}", transaction=transaction)
+                transaction.processing_status = "posted"
+            else:
+                transaction.processing_status = "review"
+                transaction.exception_reason = "Amount does not exactly match total open balance; landlord review required." if lease else None
         db.session.commit()
         return transaction, "created"
     except IntegrityError:
@@ -515,9 +594,11 @@ def daraja_c2b_confirmation(configuration_id):
     if configuration is None:
         return jsonify({"ResultCode": 1, "ResultDesc": "Unknown configuration"}), 404
 
+    if not _callback_is_verified():
+        return jsonify({"ResultCode": 1, "ResultDesc": "Unverified callback source"}), 403
     payload = _callback_payload()
     try:
-        _, persistence_result = _persist_callback(configuration, payload)
+        _, persistence_result = _persist_callback(configuration, payload, verified=True)
     except SQLAlchemyError:
         db.session.rollback()
         current_app.logger.error("Unable to persist a Daraja callback inbox entry.")
@@ -538,6 +619,87 @@ def daraja_c2b_confirmation(configuration_id):
     return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
 
 
+def _owned_transaction(transaction_id, landlord_id):
+    return (MpesaCallbackTransaction.query.join(PropertyPayBillConfiguration, MpesaCallbackTransaction.paybill_configuration_id == PropertyPayBillConfiguration.id)
+        .filter(MpesaCallbackTransaction.id == transaction_id, PropertyPayBillConfiguration.property.has(owner_id=landlord_id)).first())
+
+
+@mpesa_bp.post("/api/mpesa/transactions/<int:transaction_id>/allocate")
+@jwt_required()
+def allocate_review_transaction(transaction_id):
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    transaction = _owned_transaction(transaction_id, landlord_id)
+    if transaction is None:
+        return jsonify({"error": "M-Pesa transaction not found."}), 404
+    if transaction.processing_status == "posted":
+        return jsonify({"error": "Transaction already posted.", "transaction": _transaction_dict(transaction)}), 409
+    if transaction.processing_status != "review" or not transaction.lease_id or transaction.amount is None:
+        return jsonify({"error": "Transaction is not in the review queue."}), 409
+    key = (request.headers.get("Idempotency-Key") or "").strip()
+    if not key or len(key) > 128:
+        return jsonify({"error": "A valid Idempotency-Key header is required."}), 400
+    data = request.get_json(silent=True) or {}
+    lease = db.session.get(Lease, transaction.lease_id)
+    open_map = {c.id: (c, b) for c, b in _open_charges_for_lease(lease.id)}
+    requested = data.get("allocations")
+    if requested is None:
+        allocations = [(c, b) for c, b in open_map.values() if b <= Decimal(transaction.amount)]
+        # greedy oldest-first up to amount
+        allocations, remaining = [], Decimal(transaction.amount)
+        for charge, bal in open_map.values():
+            take = min(bal, remaining)
+            if take > 0:
+                allocations.append((charge, take)); remaining -= take
+            if remaining <= 0: break
+    else:
+        if not isinstance(requested, list) or not requested:
+            return jsonify({"error": "allocations must be a non-empty list."}), 400
+        allocations = []
+        seen_charge_ids = set()
+        for item in requested:
+            if not isinstance(item, dict) or item.get("charge_id") not in open_map:
+                return jsonify({"error": "One or more charges were not found for this lease."}), 404
+            if item["charge_id"] in seen_charge_ids:
+                return jsonify({"error": "A charge can appear only once per allocation request."}), 400
+            seen_charge_ids.add(item["charge_id"])
+            try: amt = Decimal(str(item.get("amount")))
+            except Exception: return jsonify({"error": "Invalid allocation amount."}), 400
+            if amt <= 0 or amt > open_map[item["charge_id"]][1]:
+                return jsonify({"error": "Allocation exceeds charge balance."}), 409
+            allocations.append((open_map[item["charge_id"]][0], amt))
+    total = sum((a for _, a in allocations), Decimal("0.00"))
+    if total <= 0 or total > Decimal(transaction.amount):
+        return jsonify({"error": "Allocations must be positive and not exceed transaction amount."}), 409
+    try:
+        payment = _create_payment_with_allocations(lease.tenant_id, Decimal(transaction.amount), transaction.provider_transaction_id, allocations, f"mpesa-review:{transaction.id}:{key}", audit="landlord_review_allocate", transaction=transaction)
+        record_audit(landlord_id, landlord_id, "mpesa_review_allocate", "mpesa_callback_transaction", transaction.id, {"payment_id": payment.id, "amount": str(transaction.amount)})
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback(); return jsonify({"error": "Allocation conflicts with an existing posting."}), 409
+    except SQLAlchemyError:
+        db.session.rollback(); return jsonify({"error": "Unable to allocate transaction."}), 500
+    return jsonify({"transaction": _transaction_dict(transaction), "payment_id": payment.id}), 200
+
+
+@mpesa_bp.post("/api/mpesa/transactions/<int:transaction_id>/reject")
+@jwt_required()
+def reject_review_transaction(transaction_id):
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    transaction = _owned_transaction(transaction_id, landlord_id)
+    if transaction is None:
+        return jsonify({"error": "M-Pesa transaction not found."}), 404
+    if transaction.processing_status not in ("review", "exception", "matched"):
+        return jsonify({"error": "Transaction cannot be rejected in its current state."}), 409
+    transaction.processing_status = "rejected"; transaction.audit_action = "landlord_review_reject"; transaction.processed_at = datetime.now(timezone.utc)
+    record_audit(landlord_id, landlord_id, "mpesa_review_reject", "mpesa_callback_transaction", transaction.id, {"provider_transaction_id": transaction.provider_transaction_id})
+    db.session.commit()
+    return jsonify({"transaction": _transaction_dict(transaction)}), 200
+
+
 @mpesa_bp.get("/api/mpesa/transactions")
 @jwt_required()
 def list_mpesa_transactions():
@@ -556,7 +718,7 @@ def list_mpesa_transactions():
     )
     status = request.args.get("status")
     if status:
-        if status not in {"received", "matched", "exception", "processed"}:
+        if status not in {"received", "matched", "exception", "processed", "review", "posted", "rejected"}:
             return jsonify({"error": "Unsupported transaction status."}), 400
         query = query.filter_by(processing_status=status)
 

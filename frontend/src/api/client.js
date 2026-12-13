@@ -1,4 +1,5 @@
 const TOKEN_STORAGE_KEY = 'nyumbaflow.access_token'
+const REFRESH_TOKEN_STORAGE_KEY = 'nyumbaflow.refresh_token'
 export const SESSION_EXPIRED_EVENT = 'nyumbaflow:session-expired'
 
 export function getAccessToken() {
@@ -17,11 +18,51 @@ export function storeAccessToken(token) {
   }
 }
 
+export function getRefreshToken() {
+  try {
+    return window.sessionStorage.getItem(REFRESH_TOKEN_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function storeRefreshToken(token) {
+  try {
+    if (token) window.sessionStorage.setItem(REFRESH_TOKEN_STORAGE_KEY, token)
+    else window.sessionStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
+  } catch {
+    // Clearing/saving is best-effort when browser storage is unavailable.
+  }
+}
+
 export function clearAccessToken() {
   try {
     window.sessionStorage.removeItem(TOKEN_STORAGE_KEY)
+    window.sessionStorage.removeItem(REFRESH_TOKEN_STORAGE_KEY)
   } catch {
     // Clearing is best-effort when browser storage is unavailable.
+  }
+}
+
+async function tryRefresh() {
+  const refreshToken = getRefreshToken()
+  if (!refreshToken) return false
+  try {
+    const response = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${refreshToken}`,
+      },
+    })
+    if (!response.ok) return false
+    const result = await response.json()
+    if (!result?.access_token) return false
+    storeAccessToken(result.access_token)
+    if (result.refresh_token) storeRefreshToken(result.refresh_token)
+    return true
+  } catch {
+    return false
   }
 }
 
@@ -59,15 +100,30 @@ export async function apiRequest(path, {
     if (token) requestHeaders.set('Authorization', `Bearer ${token}`)
   }
 
+  const doFetch = () => fetch(path, {
+    method,
+    headers: requestHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+
   let response
   try {
-    response = await fetch(path, {
-      method,
-      headers: requestHeaders,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
+    response = await doFetch()
   } catch {
     throw new ApiError('Unable to reach NyumbaFlow. Check your connection and try again.')
+  }
+
+  // Access token expired: rotate once via refresh token and retry.
+  if (response.status === 401 && authenticated && !path.startsWith('/api/auth/')) {
+    if (await tryRefresh()) {
+      const token = getAccessToken()
+      if (token) requestHeaders.set('Authorization', `Bearer ${token}`)
+      try {
+        response = await doFetch()
+      } catch {
+        throw new ApiError('Unable to reach NyumbaFlow. Check your connection and try again.')
+      }
+    }
   }
 
   const result = await readResponse(response)

@@ -14,6 +14,9 @@ class User(db.Model):
     email = db.Column(db.String(255), unique = True, nullable = False, index = True)
     password_hash = db.Column(db.String(255), nullable = False)
     role = db.Column(db.String(20), nullable = False, default = "landlord")
+    # Bumped on logout / password change / reset to revoke all JWTs
+    # carrying an older `tv` claim (refresh tokens included).
+    token_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
     created_at = db.Column(db.DateTime(timezone = True), nullable = False, default = lambda: datetime.now(timezone.utc),)
     tenants = db.relationship("Tenant", back_populates = "owner", cascade = "all, delete-orphan",)
     
@@ -223,6 +226,8 @@ class Tenant(db.Model):
     full_name = db.Column(db.String(120), nullable = False)
     email = db.Column(db.String(255), unique = True, nullable = False, index = True)
     phone_number = db.Column(db.String(30), nullable = True, index = True)
+    whatsapp_enabled = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
+    messaging_opt_out = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
     national_id_last4 = db.Column(db.String(4), nullable = True)
     created_at = db.Column(db.DateTime(timezone = True), nullable = False, default = lambda: datetime.now(timezone.utc),)
     
@@ -702,6 +707,9 @@ class MpesaCallbackTransaction(db.Model):
         index=True,
     )
     exception_reason = db.Column(db.Text, nullable=True)
+    payment_id = db.Column(db.Integer, db.ForeignKey("payments.id", ondelete="RESTRICT"), nullable=True, index=True)
+    verification_status = db.Column(db.String(20), nullable=False, default="unverified")
+    audit_action = db.Column(db.String(50), nullable=True)
     received_at = db.Column(
         db.DateTime(timezone=True),
         nullable=False,
@@ -730,12 +738,16 @@ class MpesaCallbackTransaction(db.Model):
             name="uq_mpesa_callback_provider_transaction",
         ),
         CheckConstraint(
-            "processing_status IN ('received', 'matched', 'exception', 'processed')",
+            "processing_status IN ('received', 'matched', 'exception', 'processed', 'review', 'posted', 'rejected')",
             name="ck_mpesa_callback_processing_status",
         ),
         CheckConstraint(
             "amount IS NULL OR amount > 0",
             name="ck_mpesa_callback_amount_positive",
+        ),
+        CheckConstraint(
+            "verification_status IN ('unverified', 'verified')",
+            name="ck_mpesa_callback_verification_status",
         ),
         CheckConstraint(
             "currency IS NULL OR length(currency) = 3",
@@ -747,3 +759,108 @@ class MpesaCallbackTransaction(db.Model):
             "received_at",
         ),
     )
+
+
+class PasswordResetToken(db.Model):
+    """Single-use, expiring password-reset token (stored hashed)."""
+
+    __tablename__ = "password_reset_tokens"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    token_hash = db.Column(db.String(64), nullable=False, unique=True, index=True)
+    expires_at = db.Column(db.DateTime(timezone=True), nullable=False)
+    used_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    user = db.relationship("User")
+
+
+class MessageLog(db.Model):
+    """Record of a rent reminder / receipt message attempt."""
+
+    __tablename__ = "message_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    landlord_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tenant_id = db.Column(
+        db.Integer,
+        db.ForeignKey("tenants.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    channel = db.Column(db.String(20), nullable=False)  # whatsapp|sms|email
+    template = db.Column(db.String(50), nullable=False)
+    recipient = db.Column(db.String(120), nullable=True)
+    status = db.Column(db.String(20), nullable=False, default="queued")
+    provider_message_id = db.Column(db.String(120), nullable=True)
+    error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+    sent_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "channel IN ('whatsapp', 'sms', 'email')",
+            name="ck_message_log_channel",
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'sent', 'failed', 'skipped')",
+            name="ck_message_log_status",
+        ),
+    )
+
+
+class AuditLog(db.Model):
+    """Audit trail for money-affecting landlord actions."""
+
+    __tablename__ = "audit_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    landlord_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    actor_user_id = db.Column(
+        db.Integer,
+        db.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    action = db.Column(db.String(80), nullable=False)
+    entity_type = db.Column(db.String(50), nullable=True)
+    entity_id = db.Column(db.Integer, nullable=True)
+    details = db.Column(db.JSON, nullable=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+
+def record_audit(landlord_id, actor_user_id, action, entity_type=None, entity_id=None, details=None):
+    """Append an audit row in the current transaction (caller commits)."""
+    db.session.add(AuditLog(
+        landlord_id=landlord_id,
+        actor_user_id=actor_user_id,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        details=details,
+    ))

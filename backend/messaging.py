@@ -1,0 +1,194 @@
+"""Tenant messaging: WhatsApp-first with SMS fallback, provider-agnostic.
+
+Delivery goes through a generic HTTP webhook configured by env
+(MESSAGING_WEBHOOK_URL / MESSAGING_API_KEY) so any aggregator
+(Africa's Talking, Twilio, ...) can be plugged in without code changes.
+With no webhook configured, messages are recorded as 'queued' and
+logged (dev/null provider) — never silently dropped. Every attempt
+is written to MessageLog.
+"""
+import os
+from datetime import datetime, timezone
+
+import requests
+from flask import Blueprint, current_app, jsonify, request
+from flask_jwt_extended import jwt_required
+
+from authorization import get_current_landlord_id
+from extensions import db
+from models import Charge, Invoice, Lease, MessageLog, PaymentAllocation, Tenant, Unit, Property
+from sqlalchemy import func
+
+messaging_bp = Blueprint("messaging", __name__, url_prefix="/api/messaging")
+
+TEMPLATES = ("rent_due", "overdue", "payment_received")
+
+
+def _render(template, params):
+    amount = params.get("amount")
+    due = params.get("due_date")
+    if template == "rent_due":
+        return (f"Hello {params.get('tenant_name','')}, rent of KES {amount} "
+                f"is due on {due}. Please pay via your PayBill account reference.")
+    if template == "overdue":
+        return (f"Hello {params.get('tenant_name','')}, KES {amount} is overdue "
+                f"(due {due}). Please pay via your PayBill account reference or contact your landlord.")
+    if template == "payment_received":
+        return (f"Hello {params.get('tenant_name','')}, we received KES {amount}. "
+                "Thank you. A receipt is available from your landlord.")
+    return ""
+
+
+def _deliver(channel, recipient, text):
+    """Return (status, provider_message_id, error)."""
+    url = os.getenv("MESSAGING_WEBHOOK_URL")
+    if not url:
+        current_app.logger.info("Messaging webhook unset; %s to %s queued", channel, recipient)
+        return "queued", None, None
+    headers = {}
+    if os.getenv("MESSAGING_API_KEY"):
+        headers["Authorization"] = f"Bearer {os.environ['MESSAGING_API_KEY']}"
+    try:
+        resp = requests.post(
+            url,
+            json={"channel": channel, "to": recipient, "text": text},
+            headers=headers,
+            timeout=10,
+        )
+        if resp.ok:
+            try:
+                pid = resp.json().get("id") or resp.json().get("message_id")
+            except Exception:
+                pid = None
+            return "sent", pid, None
+        return "failed", None, f"Provider HTTP {resp.status_code}"
+    except Exception as exc:  # provider unreachable etc.
+        return "failed", None, str(exc)[:500]
+
+
+def send_tenant_message(landlord_id, tenant, template, params=None):
+    """Send via WhatsApp if enabled+phone, else SMS; respect opt-out. Logs every attempt."""
+    params = params or {}
+    params.setdefault("tenant_name", tenant.full_name)
+    text = _render(template, params)
+    log = MessageLog(
+        landlord_id=landlord_id, tenant_id=tenant.id, template=template,
+        recipient=tenant.phone_number,
+    )
+    if getattr(tenant, "messaging_opt_out", False):
+        log.channel = "sms"
+        log.status = "skipped"
+        log.error = "Tenant opted out of messaging"
+    elif not tenant.phone_number:
+        log.channel = "sms"
+        log.status = "skipped"
+        log.error = "Tenant has no phone number"
+    else:
+        whatsapp = bool(getattr(tenant, "whatsapp_enabled", False))
+        # WhatsApp first; fall back to SMS when the provider rejects it.
+        channels = ["whatsapp", "sms"] if whatsapp else ["sms"]
+        status, pid, error = "failed", None, None
+        for channel in channels:
+            status, pid, error = _deliver(channel, tenant.phone_number, text)
+            if status in ("sent", "queued"):
+                log.channel = channel
+                break
+            log.channel = channel
+        log.status = status
+        log.provider_message_id = pid
+        log.error = error
+        if status == "sent":
+            log.sent_at = datetime.now(timezone.utc)
+    db.session.add(log)
+    db.session.flush()
+    return log
+
+
+def _log_dict(log):
+    return {
+        "id": log.id, "tenant_id": log.tenant_id, "channel": log.channel,
+        "template": log.template, "recipient": log.recipient, "status": log.status,
+        "provider_message_id": log.provider_message_id, "error": log.error,
+        "created_at": log.created_at.isoformat(),
+        "sent_at": log.sent_at.isoformat() if log.sent_at else None,
+    }
+
+
+@messaging_bp.post("/reminders/<int:tenant_id>")
+@jwt_required()
+def send_reminder(tenant_id):
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    tenant = Tenant.query.filter_by(id=tenant_id, owner_id=landlord_id).first()
+    if tenant is None:
+        return jsonify({"error": "Tenant not found."}), 404
+    data = request.get_json(silent=True) or {}
+    template = data.get("template", "rent_due")
+    if template not in TEMPLATES:
+        return jsonify({"error": f"template must be one of {', '.join(TEMPLATES)}."}), 400
+    log = send_tenant_message(landlord_id, tenant, template, {
+        "amount": data.get("amount"), "due_date": data.get("due_date"),
+    })
+    db.session.commit()
+    return jsonify({"message": _log_dict(log)}), 201
+
+
+@messaging_bp.post("/arrears-reminders")
+@jwt_required()
+def send_arrears_reminders():
+    """Send an 'overdue' reminder to every tenant with an overdue issued balance."""
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+
+    paid = (
+        db.session.query(
+            Charge.id.label("charge_id"),
+            func.coalesce(func.sum(func.coalesce(
+                PaymentAllocation.amount, 0)), 0).label("paid"),
+        )
+        .outerjoin(PaymentAllocation,
+                   PaymentAllocation.charge_id == Charge.id)
+        .group_by(Charge.id)
+        .subquery()
+    )
+    from datetime import date as _date
+    rows = (
+        db.session.query(Tenant, func.coalesce(func.sum(Charge.amount - paid.c.paid), 0))
+        .join(Lease, Lease.tenant_id == Tenant.id)
+        .join(Invoice, Invoice.lease_id == Lease.id)
+        .join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .join(Charge, Charge.invoice_id == Invoice.id)
+        .outerjoin(paid, paid.c.charge_id == Charge.id)
+        .filter(Property.owner_id == landlord_id, Tenant.owner_id == landlord_id,
+                Invoice.status == "issued", Invoice.due_date < _date.today())
+        .group_by(Tenant.id)
+        .having(func.coalesce(func.sum(Charge.amount - paid.c.paid), 0) > 0)
+        .all()
+    )
+    logs = []
+    for tenant, balance in rows:
+        log = send_tenant_message(landlord_id, tenant, "overdue", {"amount": str(balance)})
+        logs.append(log)
+    db.session.commit()
+    return jsonify({
+        "messages": [_log_dict(log) for log in logs],
+        "count": len(logs),
+    }), 201
+
+
+@messaging_bp.get("/logs")
+@jwt_required()
+def list_message_logs():
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    logs = (
+        MessageLog.query.filter_by(landlord_id=landlord_id)
+        .order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
+        .limit(200)
+        .all()
+    )
+    return jsonify({"messages": [_log_dict(l) for l in logs], "count": len(logs)}), 200

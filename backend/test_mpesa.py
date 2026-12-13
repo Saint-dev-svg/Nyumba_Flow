@@ -314,7 +314,10 @@ def test_callback_with_msisdn_still_matches_and_only_stages_in_inbox(
         transaction = MpesaCallbackTransaction.query.filter_by(
             provider_transaction_id="QK-MSISDN"
         ).one()
-        assert transaction.processing_status == "matched"
+        # No open issued invoices, so nothing can auto-post: verified
+        # callback goes to the landlord review queue instead.
+        assert transaction.processing_status == "review"
+        assert transaction.verification_status == "verified"
         assert transaction.unit_id == channel["unit_id"]
         assert transaction.lease_id == channel["lease_id"]
         assert transaction.provider_metadata == {
@@ -474,7 +477,7 @@ def test_exact_duplicate_callback_is_idempotent(app, channel):
             provider_transaction_id="QK-DUPLICATE"
         ).all()
         assert len(transactions) == 1
-        assert transactions[0].processing_status == "matched"
+        assert transactions[0].processing_status == "review"
         assert transactions[0].account_reference == "A1"
         assert transactions[0].amount == Decimal("15000.00")
 
@@ -520,9 +523,10 @@ def test_conflicting_duplicate_callback_is_rejected_without_overwriting_original
         assert transaction.business_shortcode == "600111"
         assert transaction.account_reference == "A1"
         assert transaction.amount == Decimal("15000.00")
-        assert transaction.provider_transaction_at.strftime(
-            "%Y%m%d%H%M%S"
-        ) == "20261106123000"
+        from datetime import timedelta, timezone as _tz
+        assert transaction.provider_transaction_at.astimezone(
+            _tz(timedelta(hours=3))
+        ).strftime("%Y%m%d%H%M%S") == "20261106123000"
         assert transaction.currency == "KES"
 
 

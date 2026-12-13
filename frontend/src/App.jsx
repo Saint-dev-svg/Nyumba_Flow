@@ -2480,6 +2480,29 @@ function ArrearsPage() {
     error: '',
   })
   const [retryCount, setRetryCount] = useState(0)
+  const [reminderState, setReminderState] = useState({ sending: false, message: '', error: '' })
+
+  async function sendArrearsReminders() {
+    setReminderState({ sending: true, message: '', error: '' })
+    try {
+      const result = await apiRequest('/api/messaging/arrears-reminders', {
+        method: 'POST',
+        authenticated: true,
+        body: {},
+      })
+      setReminderState({
+        sending: false,
+        message: `Reminder sent/queued for ${result?.count ?? 0} tenant(s).`,
+        error: '',
+      })
+    } catch (error) {
+      setReminderState({
+        sending: false,
+        message: '',
+        error: error.message || 'Reminders could not be sent.',
+      })
+    }
+  }
 
   useEffect(() => {
     let isCurrent = true
@@ -2627,6 +2650,18 @@ function ArrearsPage() {
                 <span>Total overdue</span>
                 <strong>{formatKes(report.summary.total_overdue)}</strong>
               </article>
+              <div>
+                <button
+                  className="retry-button"
+                  type="button"
+                  disabled={reminderState.sending || report.invoices.length === 0}
+                  onClick={sendArrearsReminders}
+                >
+                  {reminderState.sending ? 'Sending reminders…' : 'Send arrears reminders (WhatsApp/SMS)'}
+                </button>
+                {reminderState.message && <p role="status">{reminderState.message}</p>}
+                {reminderState.error && <p role="alert">{reminderState.error}</p>}
+              </div>
               <article className="report-metric">
                 <span>Overdue tenants</span>
                 <strong>{report.summary.overdue_tenant_count}</strong>

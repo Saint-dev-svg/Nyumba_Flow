@@ -18,4 +18,6 @@ def create_test_app():
     return create_app({
         "TESTING": True,
         "SQLALCHEMY_DATABASE_URI": test_database_url,
+        "MPESA_ALLOW_UNVERIFIED_CALLBACKS": True,
+        "JWT_SECRET_KEY": os.getenv("JWT_SECRET_KEY", "test-secret-key-for-testing-only"),
     })

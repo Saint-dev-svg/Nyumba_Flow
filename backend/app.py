@@ -1,4 +1,5 @@
 import os
+from datetime import timedelta
 
 from extensions import db
 from dotenv import load_dotenv
@@ -17,6 +18,7 @@ from reports import reports_bp
 from tenants import tenants_bp
 from units import units_bp
 from billing_settings import billing_settings_bp
+from messaging import messaging_bp
 from utility_billing import utility_billing_bp
 
 load_dotenv()
@@ -38,6 +40,25 @@ def create_app(test_config=None):
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
     app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
     app.config["JWT_ACCESS_TOKEN_EXPIRES"] = 3600
+    app.config["JWT_REFRESH_TOKEN_EXPIRES"] = timedelta(days=30)
+    app.config.setdefault("MPESA_ALLOW_UNVERIFIED_CALLBACKS", os.getenv("MPESA_ALLOW_UNVERIFIED_CALLBACKS", "").lower() in {"1", "true", "yes"})
+    app.config.setdefault("DARAJA_CALLBACK_IP_ALLOWLIST", os.getenv("DARAJA_CALLBACK_IP_ALLOWLIST", ""))
+    app.config.setdefault("DARAJA_CALLBACK_SHARED_SECRET", os.getenv("DARAJA_CALLBACK_SHARED_SECRET", ""))
+    # CORS only for deployed frontend origin(s); unset = no cross-origin allowed
+    cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+    if cors_origins:
+        try:
+            from flask_cors import CORS
+            CORS(app, resources={r"/api/*": {"origins": cors_origins}})
+        except ImportError:
+            pass
+    @app.after_request
+    def _security_headers(resp):
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+        resp.headers.setdefault("Content-Security-Policy", "default-src 'self'")
+        return resp
 
     # Allow explicit test configuration (especially the test database URI) to
     # override environment-backed defaults.
@@ -61,6 +82,7 @@ def create_app(test_config=None):
     app.register_blueprint(units_bp)
     app.register_blueprint(utility_billing_bp)
     app.register_blueprint(billing_settings_bp)
+    app.register_blueprint(messaging_bp)
     @app.get("/api/health")
     def health_check():
         return jsonify({
@@ -70,6 +92,17 @@ def create_app(test_config=None):
 
     @app.get("/api/db-health")
     def database_health_check():
+        # Gated: unauthenticated detail leaks infra status (plan 6.2). Requires secret header or JWT.
+        from flask import request as _req
+        from flask_jwt_extended import verify_jwt_in_request
+        if _req.headers.get("X-Health-Secret") != os.getenv("HEALTH_CHECK_SECRET") or not os.getenv("HEALTH_CHECK_SECRET"):
+            try:
+                verify_jwt_in_request(optional=True)
+                from flask_jwt_extended import get_jwt_identity
+                if not get_jwt_identity():
+                    return jsonify({"status": "error", "message": "Authentication required."}), 401
+            except Exception:
+                return jsonify({"status": "error", "message": "Authentication required."}), 401
         try:
             with db.engine.connect() as connection:
                 connection.execute(text("SELECT 1"))
@@ -93,4 +126,4 @@ app = create_app()
 import models #Register models for Flask-Migrate
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.getenv("FLASK_DEBUG", "").lower() in {"1", "true", "yes"}, host="0.0.0.0", port=int(os.getenv("PORT", "5000")))

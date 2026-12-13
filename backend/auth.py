@@ -1,18 +1,48 @@
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
+
 from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy import func
 from flask_jwt_extended import (
-    create_access_token, jwt_required, get_jwt_identity,
+    create_access_token, create_refresh_token, get_jwt, jwt_required,
+    get_jwt_identity,
 )
 
 from extensions import db
-from models import User
+from mailer import send_password_reset_email
+from models import PasswordResetToken, User
+from rate_limit import auth_limiter
 
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 
 
+def _token_version(user):
+    return int(getattr(user, "token_version", 0) or 0)
+
+
+def _issue_tokens(user):
+    tv = _token_version(user)
+    access = create_access_token(identity=str(user.id), additional_claims={"tv": tv, "type": "access"})
+    refresh = create_refresh_token(identity=str(user.id), additional_claims={"tv": tv, "type": "refresh"})
+    return access, refresh
+
+
+def _tv_mismatch(user):
+    """True only when a tv claim is present and stale (legacy/test tokens have none)."""
+    claims = get_jwt() or {}
+    return "tv" in claims and int(claims["tv"]) != _token_version(user)
+
+
+def _too_many(key, limit, window):
+    return not auth_limiter.allow(key, limit, window)
+
+
 @auth_bp.post("/register")
 def register():
+    if _too_many(f"register:{request.remote_addr}", 20, 3600):
+        return jsonify({"error": "Too many registration attempts. Try again later."}), 429
     data = request.get_json(silent=True)
 
     if not isinstance(data, dict):
@@ -78,7 +108,7 @@ def register():
         current_app.logger.exception("Account registration failed")
         return jsonify({"error": "Unable to create account right now!"}), 500
 
-    access_token = create_access_token(identity=str(user.id))
+    access_token, refresh_token = _issue_tokens(user)
 
     return jsonify({
         "message": "Account created successfully.",
@@ -89,66 +119,149 @@ def register():
             "role": user.role,
         },
         "access_token": access_token,
+        "refresh_token": refresh_token,
     }), 201
-    
+
 
 @auth_bp.post("/login")
 def login():
-    data = request.get_json(silent = True)
-    
+    data = request.get_json(silent=True)
+
     if not isinstance(data, dict):
         return jsonify(
             {
-                "error" : "Request body must be valid JSON!"
+                "error": "Request body must be valid JSON!"
             }
         ), 400
-        
+
     email = data.get("email")
     password = data.get("password")
-        
+
     if not isinstance(email, str) or not isinstance(password, str):
         return jsonify(
             {
-                "error" : "Email and password are required!"
+                "error": "Email and password are required!"
             }
         ), 400
-        
+
     email = email.strip().lower()
-    
+
     if not email or not password:
         return jsonify(
             {
-                "error" : "Email and password are required!"
+                "error": "Email and password are required!"
             }
         ), 400
-        
+
+    if _too_many(f"login:{request.remote_addr}:{email}", 10, 60):
+        return jsonify({"error": "Too many login attempts. Try again shortly."}), 429
+
     user = User.query.filter(
         func.lower(User.email) == email
     ).first()
-    
+
     if user is None or not user.check_password(password):
         return jsonify(
             {
-                "error" : "Invalid email or password!"
+                "error": "Invalid email or password!"
             }
         ), 401
-        
-    access_token = create_access_token(identity=str(user.id))
-    
+
+    access_token, refresh_token = _issue_tokens(user)
+
     return jsonify(
         {
-            "message" : "Login successful!", 
-            "user" : {
-                "id" : user.id,
-                "full_name" : user.full_name,
-                "email" : user.email,
-                "role" : user.role,
+            "message": "Login successful!",
+            "user": {
+                "id": user.id,
+                "full_name": user.full_name,
+                "email": user.email,
+                "role": user.role,
             },
-            "access_token" : access_token
+            "access_token": access_token,
+            "refresh_token": refresh_token,
         }
     ), 200
-        
-    
+
+
+@auth_bp.post("/refresh")
+@jwt_required(refresh=True)
+def refresh():
+    user = db.session.get(User, int(get_jwt_identity()))
+    if user is None or _tv_mismatch(user):
+        return jsonify({"error": "Session is no longer valid. Please log in again."}), 401
+    access_token, refresh_token = _issue_tokens(user)
+    return jsonify({"access_token": access_token, "refresh_token": refresh_token}), 200
+
+
+@auth_bp.post("/logout")
+@jwt_required()
+def logout():
+    user = db.session.get(User, int(get_jwt_identity()))
+    if user is None:
+        return jsonify({"error": "User account not found."}), 404
+    # Revokes all access/refresh tokens carrying the old tv claim.
+    user.token_version = _token_version(user) + 1
+    db.session.commit()
+    return jsonify({"message": "Logged out successfully."}), 200
+
+
+@auth_bp.post("/password-reset/request")
+def password_reset_request():
+    data = request.get_json(silent=True) or {}
+    email = data.get("email")
+    generic = jsonify({"message": "If that email has an account, a reset link has been sent."}), 200
+    if not isinstance(email, str):
+        return generic
+    email = email.strip().lower()
+    if _too_many(f"pwreset:{request.remote_addr}:{email}", 5, 3600):
+        return generic
+    user = User.query.filter(func.lower(User.email) == email).first()
+    if user is None:
+        return generic
+    raw_token = secrets.token_urlsafe(32)
+    record = PasswordResetToken(
+        user_id=user.id,
+        token_hash=hashlib.sha256(raw_token.encode()).hexdigest(),
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    )
+    db.session.add(record)
+    db.session.commit()
+    try:
+        send_password_reset_email(user, raw_token)
+    except Exception:
+        current_app.logger.exception("Password reset email failed")
+    return generic
+
+
+@auth_bp.post("/password-reset/confirm")
+def password_reset_confirm():
+    data = request.get_json(silent=True) or {}
+    token = data.get("token")
+    password = data.get("password")
+    if not isinstance(token, str) or not isinstance(password, str):
+        return jsonify({"error": "Token and password are required!"}), 400
+    if len(password) < 12 or len(password) > 128:
+        return jsonify({"error": "Password must be between 12 and 128 characters."}), 400
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    record = PasswordResetToken.query.filter_by(token_hash=token_hash).first()
+    now = datetime.now(timezone.utc)
+    if record is None or record.used_at is not None or record.expires_at <= now:
+        return jsonify({"error": "This reset link is invalid or expired."}), 400
+    user = db.session.get(User, record.user_id)
+    if user is None:
+        return jsonify({"error": "This reset link is invalid or expired."}), 400
+    user.set_password(password)
+    user.token_version = _token_version(user) + 1
+    record.used_at = now
+    db.session.commit()
+    access_token, refresh_token = _issue_tokens(user)
+    return jsonify({
+        "message": "Password updated successfully.",
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    }), 200
+
 
 @auth_bp.get("/me")
 @jwt_required()
@@ -159,6 +272,8 @@ def get_current_user():
 
     if user is None:
         return jsonify({"error": "User account not found."}), 404
+    if _tv_mismatch(user):
+        return jsonify({"error": "Session is no longer valid. Please log in again."}), 401
 
     return jsonify({
         "user": {

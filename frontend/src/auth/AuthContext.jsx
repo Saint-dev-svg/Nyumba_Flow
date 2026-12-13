@@ -6,6 +6,7 @@ import {
   getAccessToken,
   SESSION_EXPIRED_EVENT,
   storeAccessToken,
+  storeRefreshToken,
 } from '../api/client.js'
 
 let startupValidationPromise = null
@@ -80,6 +81,7 @@ export function AuthProvider({ children }) {
     }
 
     storeAccessToken(result.access_token)
+    storeRefreshToken(result.refresh_token)
     let authenticatedUser = result.user
     if (!authenticatedUser) {
       const current = await apiRequest('/api/auth/me', { authenticated: true })
@@ -91,7 +93,8 @@ export function AuthProvider({ children }) {
   }
 
   function logout() {
-    // Client-side logout only: the backend does not provide token revocation.
+    // Revoke server-side tokens (bumps token_version), best-effort.
+    apiRequest('/api/auth/logout', { method: 'POST', authenticated: true }).catch(() => {})
     clearAccessToken()
     sessionExpiredHandled.current = true
     setUser(null)
