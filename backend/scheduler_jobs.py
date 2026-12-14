@@ -1,0 +1,226 @@
+"""Scheduler Phase B2: scheduled-job execution layer (no loop yet).
+
+A runner executes ONE named job occurrence (job_name, scheduled_for)
+safely under concurrency and crashes:
+
+- A PostgreSQL session-level advisory lock (per job name, on a dedicated
+  connection) ensures only one instance executes that job at a time.
+- The ScheduledJobRun unique (job_name, scheduled_for) row is the
+  occurrence claim/history: inserted as ``running`` before execution,
+  finished as ``succeeded``/``failed`` afterwards.
+- Crash recovery: if we acquire the advisory lock and find a ``running``
+  row, no executor holds the lock, so that row is abandoned — it is
+  recovered (previous attempt preserved in counts) and re-executed.
+  A genuinely active executor holds the lock, so contenders skip
+  instead of recovering its live run.
+
+Transaction ownership: job functions commit in small units (per
+landlord) themselves via the Phase A services; the runner only owns
+the JobRun claim/finish transactions. Message delivery remains
+at-least-once (see messaging.send_tenant_message): a provider may
+accept a message whose claiming transaction later rolls back.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from billing import generate_subscription_invoice_for_landlord
+from extensions import db
+from messaging import send_arrears_reminders_for_landlord
+from models import ScheduledJobRun, Subscription, User
+from utility_billing import generate_monthly_drafts_for_landlord
+
+
+@dataclass
+class JobRunResult:
+    run_id: int | None
+    outcome: str  # succeeded | failed | skipped_locked | skipped_duplicate
+    counts: dict | None = None
+
+
+@contextmanager
+def _advisory_lock(engine, job_name):
+    """Hold a session-level advisory lock on a dedicated connection."""
+    connection = engine.connect()
+    acquired = False
+    try:
+        acquired = bool(connection.execute(
+            text("SELECT pg_try_advisory_lock(hashtext(:key))"),
+            {"key": f"scheduler:{job_name}"},
+        ).scalar())
+        yield acquired
+    finally:
+        try:
+            if acquired:
+                connection.execute(
+                    text("SELECT pg_advisory_unlock(hashtext(:key))"),
+                    {"key": f"scheduler:{job_name}"},
+                )
+        finally:
+            connection.close()  # closing also releases any held lock
+
+
+def _previous_attempt(run):
+    return {
+        "status": run.status,
+        "started_at": run.started_at.isoformat() if run.started_at else None,
+        "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "error": run.error,
+        "counts": run.counts,
+    }
+
+
+def _claim_occurrence(job_name, scheduled_for, now):
+    """Return (run, already_succeeded). Caller must hold the advisory lock."""
+    existing = ScheduledJobRun.query.filter_by(
+        job_name=job_name, scheduled_for=scheduled_for).first()
+    if existing is not None and existing.status == "succeeded":
+        return existing, True
+    if existing is None:
+        run = ScheduledJobRun(
+            job_name=job_name, scheduled_for=scheduled_for,
+            status="running", started_at=now,
+        )
+        db.session.add(run)
+        try:
+            db.session.commit()
+            return run, False
+        except IntegrityError:
+            db.session.rollback()
+            existing = ScheduledJobRun.query.filter_by(
+                job_name=job_name, scheduled_for=scheduled_for).first()
+            if existing is not None and existing.status == "succeeded":
+                return existing, True
+            if existing is None:
+                raise
+    # existing is running (abandoned: we hold the lock) or failed: retry it.
+    recovered = existing.status == "running"
+    counts = dict(existing.counts or {})
+    previous = list(counts.get("previous_attempts") or [])
+    previous.append(_previous_attempt(existing))
+    counts["previous_attempts"] = previous
+    if recovered:
+        counts["recovered_abandoned"] = True
+    existing.status = "running"
+    existing.started_at = now
+    existing.finished_at = None
+    existing.error = None
+    existing.counts = counts
+    db.session.commit()
+    return existing, False
+
+
+def run_scheduled_job(job_name, scheduled_for, job_fn):
+    """Execute one occurrence of ``job_fn(business_date) -> counts``.
+
+    Returns a JobRunResult. Re-raises the job's exception after marking
+    the run ``failed``. Contending or already-succeeded occurrences
+    return ``skipped_locked``/``skipped_duplicate`` without executing.
+    Must be called inside a Flask app context (uses the app DB session).
+    """
+    with _advisory_lock(db.engine, job_name) as acquired:
+        if not acquired:
+            existing = ScheduledJobRun.query.filter_by(
+                job_name=job_name, scheduled_for=scheduled_for).first()
+            return JobRunResult(
+                existing.id if existing else None, "skipped_locked",
+                existing.counts if existing else None,
+            )
+        run, already_succeeded = _claim_occurrence(
+            job_name, scheduled_for, datetime.now(timezone.utc))
+        if already_succeeded:
+            return JobRunResult(run.id, "skipped_duplicate", run.counts)
+        base_counts = dict(run.counts or {})
+        try:
+            result_counts = job_fn(scheduled_for) or {}
+        except Exception as exc:
+            db.session.rollback()
+            run = db.session.get(ScheduledJobRun, run.id)
+            run.status = "failed"
+            run.finished_at = datetime.now(timezone.utc)
+            run.error = str(exc)[:2000]
+            db.session.commit()
+            raise
+        run = db.session.get(ScheduledJobRun, run.id)
+        run.status = "succeeded"
+        run.finished_at = datetime.now(timezone.utc)
+        merged = {**base_counts, **result_counts}
+        run.counts = merged
+        run.error = None
+        db.session.commit()
+        return JobRunResult(run.id, "succeeded", merged)
+
+
+# --- Registered jobs (Phase A services, per-landlord commits) ----------------
+
+JOB_REGISTRY = {}
+
+
+def register_job(name):
+    def decorator(fn):
+        JOB_REGISTRY[name] = fn
+        return fn
+    return decorator
+
+
+def _landlord_ids():
+    return [u.id for u in User.query.filter_by(role="landlord", is_active=True).order_by(User.id).all()]
+
+
+@register_job("monthly-drafts")
+def _monthly_drafts_job(business_date):
+    counts = {"landlords": 0, "created": 0, "already_existing": 0, "needs_readings": 0, "failed_landlords": 0}
+    for landlord_id in _landlord_ids():
+        counts["landlords"] += 1
+        result, error = generate_monthly_drafts_for_landlord(
+            landlord_id, business_date=business_date)
+        if error or result is None:
+            counts["failed_landlords"] += 1
+            continue
+        counts["created"] += result["created_count"]
+        counts["already_existing"] += result["already_existing_count"]
+        counts["needs_readings"] += result["needs_reading_count"]
+    return counts
+
+
+@register_job("arrears-reminders")
+def _arrears_reminders_job(business_date):
+    counts = {"landlords": 0, "messages": 0, "sent": 0, "queued": 0, "failed": 0, "skipped": 0}
+    for landlord_id in _landlord_ids():
+        counts["landlords"] += 1
+        logs = send_arrears_reminders_for_landlord(
+            landlord_id, business_date,
+            idempotency_key_for=lambda tenant: f"overdue:{tenant.id}:{business_date.isoformat()}",
+        )
+        db.session.commit()  # small unit: one landlord per transaction
+        for log in logs:
+            counts["messages"] += 1
+            if log.status in counts:
+                counts[log.status] += 1
+    return counts
+
+
+@register_job("subscription-invoices")
+def _subscription_invoices_job(business_date):
+    counts = {"subscriptions": 0, "created": 0, "existing": 0}
+    subscription_rows = (
+        Subscription.query.filter(Subscription.status != "cancelled").order_by(Subscription.id).all()
+    )
+    for sub in subscription_rows:
+        counts["subscriptions"] += 1
+        _inv, created, error = generate_subscription_invoice_for_landlord(
+            sub.landlord_id, business_date)
+        if error:
+            continue
+        counts["created" if created else "existing"] += 1
+    return counts
+
+
+def run_registered_job(job_name, scheduled_for):
+    """Execute a registered job occurrence by name."""
+    if job_name not in JOB_REGISTRY:
+        raise KeyError(f"Unknown scheduled job: {job_name}")
+    return run_scheduled_job(job_name, scheduled_for, JOB_REGISTRY[job_name])

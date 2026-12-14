@@ -228,18 +228,24 @@ def arrears_reminder_targets(landlord_id, business_date):
     )
 
 
-def send_arrears_reminders_for_landlord(landlord_id, business_date=None):
+def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempotency_key_for=None):
     """Send 'overdue' reminders to one landlord's overdue tenants.
 
     Flushes MessageLog rows only — the caller commits (endpoint or,
     later, the scheduler). Reuses send_tenant_message() provider,
-    opt-out and fallback behavior unchanged.
+    opt-out and fallback behavior unchanged. ``idempotency_key_for``
+    (optional callable tenant -> str) supplies per-tenant dedupe keys
+    for scheduled runs; omitted = legacy behavior (keyless sends).
     """
     if business_date is None:
         business_date = datetime.now(BUSINESS_TIMEZONE).date()
     logs = []
     for tenant, balance in arrears_reminder_targets(landlord_id, business_date):
-        logs.append(send_tenant_message(landlord_id, tenant, "overdue", {"amount": str(balance)}))
+        key = idempotency_key_for(tenant) if idempotency_key_for else None
+        logs.append(send_tenant_message(
+            landlord_id, tenant, "overdue", {"amount": str(balance)},
+            idempotency_key=key,
+        ))
     return logs
 
 
