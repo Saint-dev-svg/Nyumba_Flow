@@ -276,18 +276,25 @@ def _owned_active_leases(landlord_id, start, end):
     )
 
 
-@utility_billing_bp.post("/invoices/generate-monthly")
-@jwt_required()
-def generate_monthly_drafts():
-    landlord_id = get_current_landlord_id()
-    if landlord_id is None:
-        return jsonify({"error": "An authenticated landlord account is required."}), 403
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be valid JSON."}), 400
-    start, end, error = _period_from_month(data.get("billing_month"))
+def generate_monthly_drafts_for_landlord(landlord_id, *, billing_month=None, business_date=None):
+    """Generate rent+utilities DRAFT invoices for one landlord.
+
+    Reusable service (no Flask request/JWT dependence): Month is taken
+    from ``billing_month`` (YYYY-MM) if given, else from the explicit
+    ``business_date``. Returns (result, None) or (None, error_message);
+    result keys mirror the legacy endpoint response fields
+    (period_start/end, due dates, created/existing/needs_readings).
+    Idempotent: the Invoice (lease, period, purpose) unique constraint
+    plus per-lease commits make re-runs safe.
+    """
+    if billing_month is None:
+        if business_date is None:
+            return None, "billing_month must use YYYY-MM format."
+        billing_month = business_date.strftime("%Y-%m")
+    start, end, error = _period_from_month(billing_month)
     if error:
-        return jsonify({"error": error}), 400
+        return None, error
+
     billing_settings = LandlordBillingSettings.query.filter_by(
         landlord_id=landlord_id
     ).first()
@@ -489,11 +496,10 @@ def generate_monthly_drafts():
         except SQLAlchemyError:
             db.session.rollback()
             current_app.logger.exception("Monthly invoice generation failed for lease %s", lease.id)
-            return jsonify({"error": "Unable to generate monthly drafts right now."}), 500
+            return None, "Unable to generate monthly drafts right now."
 
-    return jsonify({
-        "message": "Monthly draft generation completed.",
-        "billing_month": data["billing_month"],
+    return {
+        "billing_month": billing_month,
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
         "rent_due_date": rent_due_date.isoformat(),
@@ -504,4 +510,26 @@ def generate_monthly_drafts():
         "created_count": len(created),
         "already_existing_count": len(existing),
         "needs_reading_count": len(needs_readings),
+    }, None
+
+
+@utility_billing_bp.post("/invoices/generate-monthly")
+@jwt_required()
+def generate_monthly_drafts():
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be valid JSON."}), 400
+    result, error = generate_monthly_drafts_for_landlord(
+        landlord_id, billing_month=data.get("billing_month")
+    )
+    if error == "Unable to generate monthly drafts right now.":
+        return jsonify({"error": error}), 500
+    if error:
+        return jsonify({"error": error}), 400
+    return jsonify({
+        "message": "Monthly draft generation completed.",
+        **result,
     }), 200

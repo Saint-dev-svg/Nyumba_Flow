@@ -9,8 +9,11 @@ past-due blocks access after the grace window (authorization.py).
 """
 import calendar
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
@@ -27,6 +30,11 @@ def _price():
         return Decimal(os.getenv("SUBSCRIPTION_PRICE_PER_UNIT_KES", "50"))
     except Exception:
         return Decimal("50")
+
+
+def _business_today():
+    """Today in Africa/Nairobi (explicit business timezone for periods)."""
+    return datetime.now(BUSINESS_TIMEZONE).date()
 
 
 def billable_units(landlord_id):
@@ -87,22 +95,24 @@ def current_subscription():
     }), 200
 
 
-@billing_bp.post("/subscription/invoices/generate")
-@jwt_required()
-def generate_invoice():
-    landlord_id = require_landlord_account()
-    if landlord_id is None:
-        return jsonify({"error": "An authenticated landlord account is required."}), 403
+def generate_subscription_invoice_for_landlord(landlord_id, business_date):
+    """Generate (or fetch existing) this period's subscription invoice.
+
+    Reusable service (no Flask request/JWT dependence). ``business_date``
+    (a date) selects the calendar-month period explicitly — callers pass
+    Africa/Nairobi today. Returns (invoice, created, error) where error
+    is None on success or "cancelled" if the subscription is cancelled.
+    Duplicate prevention: SubscriptionInvoice unique period constraint.
+    """
     sub = get_or_create_subscription(landlord_id)
     if sub.status == "cancelled":
-        return jsonify({"error": "Subscription is cancelled."}), 409
-    today = date.today()
-    period_start = today.replace(day=1)
-    period_end = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+        return None, False, "cancelled"
+    period_start = business_date.replace(day=1)
+    period_end = business_date.replace(day=calendar.monthrange(business_date.year, business_date.month)[1])
     existing = SubscriptionInvoice.query.filter_by(
         subscription_id=sub.id, period_start=period_start, period_end=period_end).first()
     if existing is not None:
-        return jsonify({"invoice": _inv_dict(existing), "created": False}), 200
+        return existing, False, None
     units = billable_units(landlord_id)
     amount = units * Decimal(sub.price_per_unit)
     inv = SubscriptionInvoice(
@@ -112,7 +122,21 @@ def generate_invoice():
     )
     db.session.add(inv)
     db.session.commit()
-    return jsonify({"invoice": _inv_dict(inv), "created": True}), 201
+    return inv, True, None
+
+
+@billing_bp.post("/subscription/invoices/generate")
+@jwt_required()
+def generate_invoice():
+    landlord_id = require_landlord_account()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    inv, created, error = generate_subscription_invoice_for_landlord(
+        landlord_id, _business_today()
+    )
+    if error == "cancelled":
+        return jsonify({"error": "Subscription is cancelled."}), 409
+    return jsonify({"invoice": _inv_dict(inv), "created": created}), 201 if created else 200
 
 
 @billing_bp.post("/subscription/invoices/<int:invoice_id>/pay")

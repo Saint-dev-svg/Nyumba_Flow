@@ -9,6 +9,9 @@ is written to MessageLog.
 """
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
 
 import requests
 from flask import Blueprint, current_app, jsonify, request
@@ -134,14 +137,12 @@ def send_reminder(tenant_id):
     return jsonify({"message": _log_dict(log)}), 201
 
 
-@messaging_bp.post("/arrears-reminders")
-@jwt_required()
-def send_arrears_reminders():
-    """Send an 'overdue' reminder to every tenant with an overdue issued balance."""
-    landlord_id = get_current_landlord_id()
-    if landlord_id is None:
-        return jsonify({"error": "An authenticated landlord account is required."}), 403
+def arrears_reminder_targets(landlord_id, business_date):
+    """(tenant, balance) pairs with overdue issued balances for one landlord.
 
+    Reusable selection logic (no Flask request/JWT dependence);
+    ``business_date`` is the explicit Nairobi business date.
+    """
     paid = (
         db.session.query(
             Charge.id.label("charge_id"),
@@ -153,8 +154,7 @@ def send_arrears_reminders():
         .group_by(Charge.id)
         .subquery()
     )
-    from datetime import date as _date
-    rows = (
+    return (
         db.session.query(Tenant, func.coalesce(func.sum(Charge.amount - paid.c.paid), 0))
         .join(Lease, Lease.tenant_id == Tenant.id)
         .join(Invoice, Invoice.lease_id == Lease.id)
@@ -163,15 +163,36 @@ def send_arrears_reminders():
         .join(Charge, Charge.invoice_id == Invoice.id)
         .outerjoin(paid, paid.c.charge_id == Charge.id)
         .filter(Property.owner_id == landlord_id, Tenant.owner_id == landlord_id,
-                Invoice.status == "issued", Invoice.due_date < _date.today())
+                Invoice.status == "issued", Invoice.due_date < business_date)
         .group_by(Tenant.id)
         .having(func.coalesce(func.sum(Charge.amount - paid.c.paid), 0) > 0)
         .all()
     )
+
+
+def send_arrears_reminders_for_landlord(landlord_id, business_date=None):
+    """Send 'overdue' reminders to one landlord's overdue tenants.
+
+    Flushes MessageLog rows only — the caller commits (endpoint or,
+    later, the scheduler). Reuses send_tenant_message() provider,
+    opt-out and fallback behavior unchanged.
+    """
+    if business_date is None:
+        business_date = datetime.now(BUSINESS_TIMEZONE).date()
     logs = []
-    for tenant, balance in rows:
-        log = send_tenant_message(landlord_id, tenant, "overdue", {"amount": str(balance)})
-        logs.append(log)
+    for tenant, balance in arrears_reminder_targets(landlord_id, business_date):
+        logs.append(send_tenant_message(landlord_id, tenant, "overdue", {"amount": str(balance)}))
+    return logs
+
+
+@messaging_bp.post("/arrears-reminders")
+@jwt_required()
+def send_arrears_reminders():
+    """Send an 'overdue' reminder to every tenant with an overdue issued balance."""
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    logs = send_arrears_reminders_for_landlord(landlord_id)
     db.session.commit()
     return jsonify({
         "messages": [_log_dict(log) for log in logs],
