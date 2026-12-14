@@ -815,6 +815,10 @@ class MessageLog(db.Model):
     recipient = db.Column(db.String(120), nullable=True)
     status = db.Column(db.String(20), nullable=False, default="queued")
     provider_message_id = db.Column(db.String(120), nullable=True)
+    # Optional caller-supplied dedupe key (Scheduler Phase B1). NULL for
+    # legacy/manual sends; unique when present so a key can be claimed
+    # by exactly one row — see send_tenant_message().
+    idempotency_key = db.Column(db.String(255), nullable=True, unique=True, index=True)
     error = db.Column(db.Text, nullable=True)
     created_at = db.Column(
         db.DateTime(timezone=True), nullable=False,
@@ -993,4 +997,44 @@ class SubscriptionInvoice(db.Model):
         CheckConstraint("status IN ('open', 'paid', 'void')", name="ck_subscription_invoice_status"),
         CheckConstraint("amount_due >= 0", name="ck_subscription_invoice_amount_nonnegative"),
         CheckConstraint("units_billed >= 0", name="ck_subscription_invoice_units_nonnegative"),
+    )
+
+
+class ScheduledJobRun(db.Model):
+    """One execution occurrence of a scheduler job (Scheduler Phase B1).
+
+    ``scheduled_for`` is the intended business-date occurrence; the unique
+    (job_name, scheduled_for) constraint is the claim that prevents the
+    same occurrence from being executed twice (restart/concurrency safe).
+    Execution history only — no scheduling logic lives here.
+    """
+
+    __tablename__ = "scheduled_job_runs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    job_name = db.Column(db.String(100), nullable=False, index=True)
+    scheduled_for = db.Column(db.Date, nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default="running")
+    started_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    finished_at = db.Column(db.DateTime(timezone=True), nullable=True)
+    counts = db.Column(db.JSON, nullable=True)
+    error = db.Column(db.Text, nullable=True)
+    created_at = db.Column(
+        db.DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "job_name", "scheduled_for",
+            name="uq_scheduled_job_run_occurrence",
+        ),
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'failed')",
+            name="ck_scheduled_job_run_status",
+        ),
+        Index(
+            "ix_scheduled_job_runs_status_started",
+            "status", "started_at",
+        ),
     )

@@ -16,6 +16,7 @@ BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
 import requests
 from flask import Blueprint, current_app, jsonify, request
 from flask_jwt_extended import jwt_required
+from sqlalchemy.exc import IntegrityError
 
 from authorization import get_current_landlord_id
 from extensions import db
@@ -69,15 +70,72 @@ def _deliver(channel, recipient, text):
         return "failed", None, str(exc)[:500]
 
 
-def send_tenant_message(landlord_id, tenant, template, params=None):
-    """Send via WhatsApp if enabled+phone, else SMS; respect opt-out. Logs every attempt."""
+def send_tenant_message(landlord_id, tenant, template, params=None, idempotency_key=None):
+    """Send via WhatsApp if enabled+phone, else SMS; respect opt-out. Logs every attempt.
+
+    Idempotency (Phase B1): with ``idempotency_key``, the log row is
+    CLAIMED first (INSERT inside a SAVEPOINT; unique index on the key)
+    before any provider call. A duplicate key — sequential or racing —
+    returns the existing row without sending again, and the savepoint
+    rollback preserves the caller's outer transaction. Exception: a
+    row whose delivery FAILED (provider error) may be retried in place
+    by a later call with the same key (row-locked); sent/queued/skipped
+    rows are terminal and never re-sent. Without a key, behavior is
+    exactly as before.
+
+    Delivery guarantee: at-least-once, NOT exactly-once. The claim only
+    becomes durable when the CALLER commits; a crash after the provider
+    accepts the message but before that commit rolls the claim back, so
+    a retry may re-send. True exactly-once would require provider-side
+    idempotency keys, which the webhook contract does not offer.
+    """
     params = params or {}
     params.setdefault("tenant_name", tenant.full_name)
     text = _render(template, params)
     log = MessageLog(
         landlord_id=landlord_id, tenant_id=tenant.id, template=template,
-        recipient=tenant.phone_number,
+        # Placeholder for the claim insert; the delivery logic below
+        # always overwrites channel before the final flush.
+        channel="sms" if idempotency_key else None,
+        recipient=tenant.phone_number, idempotency_key=idempotency_key,
     )
+    if idempotency_key:
+        existing = MessageLog.query.filter_by(idempotency_key=idempotency_key).first()
+        if existing is not None and existing.status != "failed":
+            return existing
+        if existing is not None:
+            # Retry a previously FAILED delivery in place (same row/key):
+            # lock the row so concurrent retries serialize, then re-check
+            # its status under the lock. Terminal states (sent/queued/
+            # skipped) above are returned without re-sending; only a
+            # provider failure may be retried by a later call.
+            locked = (
+                MessageLog.query.filter_by(idempotency_key=idempotency_key)
+                .with_for_update().populate_existing().first()
+            )
+            if locked is not None:
+                if locked.status != "failed":
+                    return locked
+                log = locked
+                log.status = "queued"
+                log.error = None
+                log.provider_message_id = None
+                log.sent_at = None
+                db.session.flush()
+            else:
+                existing = None  # row vanished concurrently; claim afresh below
+        if existing is None:
+            try:
+                with db.session.begin_nested():
+                    db.session.add(log)
+                    db.session.flush()
+            except IntegrityError:
+                # Lost the race (or duplicate committed concurrently):
+                # savepoint rollback leaves the caller's transaction intact.
+                existing = MessageLog.query.filter_by(idempotency_key=idempotency_key).first()
+                if existing is not None:
+                    return existing
+                raise
     if getattr(tenant, "messaging_opt_out", False):
         log.channel = "sms"
         log.status = "skipped"
