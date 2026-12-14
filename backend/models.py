@@ -421,6 +421,9 @@ class Payment(db.Model):
     currency = db.Column(db.String(3), nullable=False, default="KES")
     method = db.Column(db.String(20), nullable=False)
     reference = db.Column(db.String(100), nullable=True)
+    # Optional Idempotency-Key from manual recording (M1): unique when
+    # present so retried POSTs replay instead of double-counting cash.
+    idempotency_key = db.Column(db.String(128), nullable=True, index=True)
     received_at = db.Column(
         db.DateTime(timezone=True),
         nullable=False,
@@ -451,6 +454,10 @@ class Payment(db.Model):
             name="ck_payment_method",
         ),
         CheckConstraint("length(currency) = 3", name="ck_payment_currency_length"),
+        UniqueConstraint(
+            "tenant_id", "idempotency_key",
+            name="uq_payment_tenant_idempotency_key",
+        ),
     )
 
 

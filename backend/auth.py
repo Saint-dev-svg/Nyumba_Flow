@@ -11,7 +11,7 @@ from flask_jwt_extended import (
 
 from extensions import db
 from mailer import send_password_reset_email
-from models import PasswordResetToken, User
+from models import PasswordResetToken, Subscription, User
 from rate_limit import auth_limiter
 
 
@@ -102,6 +102,21 @@ def register():
 
     try:
         db.session.add(user)
+        db.session.flush()
+        # M1: every landlord starts on a 14-day trial row at registration
+        # so subscription gating cannot be bypassed by never calling the
+        # billing endpoints (authorization.subscription_allows).
+        import os as _os
+        from decimal import Decimal as _Decimal
+        try:
+            trial_price = _Decimal(_os.getenv("SUBSCRIPTION_PRICE_PER_UNIT_KES", "50"))
+        except Exception:
+            trial_price = _Decimal("50")
+        db.session.add(Subscription(
+            landlord_id=user.id, status="trial", price_per_unit=trial_price,
+            trial_ends_at=datetime.now(timezone.utc) + timedelta(days=14),
+            current_period_end=datetime.now(timezone.utc) + timedelta(days=14),
+        ))
         db.session.commit()
     except Exception:
         db.session.rollback()

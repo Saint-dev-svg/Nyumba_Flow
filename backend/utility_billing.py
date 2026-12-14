@@ -221,10 +221,15 @@ def save_water_reading(property_id, unit_id):
         }), 400
 
     active_lease_ids = [lease.id for lease in Lease.query.filter_by(unit_id=unit.id).all()]
+    # Lock-in (M1): only a non-void UTILITIES invoice blocks reading
+    # changes — a rent draft must not trap the period's reading, and a
+    # void utilities invoice must not either.
     locked_invoice = Invoice.query.filter(
         Invoice.lease_id.in_(active_lease_ids or [-1]),
         Invoice.period_start == start,
         Invoice.period_end == end,
+        Invoice.purpose == "utilities",
+        Invoice.status != "void",
     ).first()
     if locked_invoice is not None:
         return jsonify({"error": "Meter readings cannot be changed after an invoice exists for this billing period."}), 409
@@ -355,6 +360,7 @@ def generate_monthly_drafts_for_landlord(landlord_id, *, billing_month=None, bus
         reading = None
         water_amount = None
         utility_total = None
+        utilities_blocked = False
         if "utilities" in missing_purposes:
             reading = WaterMeterReading.query.filter_by(
                 unit_id=unit.id, period_start=start, period_end=end
@@ -375,57 +381,37 @@ def generate_monthly_drafts_for_landlord(landlord_id, *, billing_month=None, bus
                     "unit_number": unit.unit_number,
                     "reason": reason,
                 })
-                existing.extend({
-                    "id": existing_by_purpose[purpose].id,
-                    "lease_id": lease.id,
-                    "unit_id": unit.id,
-                    "purpose": purpose,
-                } for purpose in existing_by_purpose)
-                db.session.commit()
-                continue
-            consumption = Decimal(reading.current_reading) - Decimal(reading.previous_reading)
-            water_amount = (consumption * Decimal(settings.water_rate)).quantize(
-                CENT, rounding=ROUND_HALF_UP
-            )
-            if water_amount > MAX_MONEY:
-                needs_readings.append({
-                    "lease_id": lease.id,
-                    "tenant_id": lease.tenant_id,
-                    "tenant_name": lease.tenant.full_name,
-                    "property_id": property_obj.id,
-                    "property_name": property_obj.name,
-                    "unit_id": unit.id,
-                    "unit_number": unit.unit_number,
-                    "reason": "water_charge_too_large",
-                })
-                existing.extend({
-                    "id": invoice.id,
-                    "lease_id": lease.id,
-                    "unit_id": unit.id,
-                    "purpose": purpose,
-                } for purpose, invoice in existing_by_purpose.items())
-                db.session.commit()
-                continue
-            utility_total = water_amount + Decimal(settings.garbage_fee)
-            if utility_total > MAX_MONEY:
-                needs_readings.append({
-                    "lease_id": lease.id,
-                    "tenant_id": lease.tenant_id,
-                    "tenant_name": lease.tenant.full_name,
-                    "property_id": property_obj.id,
-                    "property_name": property_obj.name,
-                    "unit_id": unit.id,
-                    "unit_number": unit.unit_number,
-                    "reason": "utilities_charge_too_large",
-                })
-                existing.extend({
-                    "id": invoice.id,
-                    "lease_id": lease.id,
-                    "unit_id": unit.id,
-                    "purpose": purpose,
-                } for purpose, invoice in existing_by_purpose.items())
-                db.session.commit()
-                continue
+                utilities_blocked = True
+            if not utilities_blocked:
+                consumption = Decimal(reading.current_reading) - Decimal(reading.previous_reading)
+                water_amount = (consumption * Decimal(settings.water_rate)).quantize(
+                    CENT, rounding=ROUND_HALF_UP
+                )
+                if water_amount > MAX_MONEY:
+                    needs_readings.append({
+                        "lease_id": lease.id,
+                        "tenant_id": lease.tenant_id,
+                        "tenant_name": lease.tenant.full_name,
+                        "property_id": property_obj.id,
+                        "property_name": property_obj.name,
+                        "unit_id": unit.id,
+                        "unit_number": unit.unit_number,
+                        "reason": "water_charge_too_large",
+                    })
+                    utilities_blocked = True
+                utility_total = None if utilities_blocked else water_amount + Decimal(settings.garbage_fee)
+                if utility_total is not None and utility_total > MAX_MONEY:
+                    needs_readings.append({
+                        "lease_id": lease.id,
+                        "tenant_id": lease.tenant_id,
+                        "tenant_name": lease.tenant.full_name,
+                        "property_id": property_obj.id,
+                        "property_name": property_obj.name,
+                        "unit_id": unit.id,
+                        "unit_number": unit.unit_number,
+                        "reason": "utilities_charge_too_large",
+                    })
+                    utilities_blocked = True
 
         invoices_to_create = []
         if "rent" in missing_purposes:
@@ -442,7 +428,7 @@ def generate_monthly_drafts_for_landlord(landlord_id, *, billing_month=None, bus
                 amount=Decimal(lease.monthly_rent),
             ))
             invoices_to_create.append(rent_invoice)
-        if "utilities" in missing_purposes:
+        if "utilities" in missing_purposes and not utilities_blocked:
             utility_charge = Charge(
                 category="utilities",
                 description="Water and garbage",

@@ -183,8 +183,18 @@ def create_maintenance():
     priority = data.get("priority", "normal")
     if priority not in ("low", "normal", "high", "urgent"):
         return jsonify({"error": "Invalid priority."}), 400
+    unit_id = data.get("unit_id")
+    if unit_id is not None:
+        unit = Unit.query.filter_by(id=unit_id, property_id=prop.id).first()
+        if unit is None:
+            return jsonify({"error": "Unit does not belong to this property."}), 400
+    tenant_id = data.get("tenant_id")
+    if tenant_id is not None:
+        tenant = Tenant.query.filter_by(id=tenant_id, owner_id=landlord_id).first()
+        if tenant is None:
+            return jsonify({"error": "Tenant not found."}), 404
     req = MaintenanceRequest(
-        property_id=prop.id, unit_id=data.get("unit_id"), tenant_id=data.get("tenant_id"),
+        property_id=prop.id, unit_id=unit_id, tenant_id=tenant_id,
         title=data["title"].strip(), description=data.get("description"), priority=priority,
     )
     db.session.add(req)

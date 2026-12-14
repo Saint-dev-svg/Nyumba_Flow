@@ -196,12 +196,48 @@ def record_payment():
             return jsonify({"error": "reference must be a string of at most 100 characters."}), 400
         reference = reference.strip() or None
 
+    # Idempotency (M1): an optional Idempotency-Key header replays the
+    # original payment instead of double-counting cash on retry; a
+    # reference matching an already Daraja-posted TransID for this
+    # tenant likewise returns that existing payment.
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip() or None
+    if idempotency_key is not None and (
+        len(idempotency_key) > 128
+        or any(ord(c) < 33 or ord(c) > 126 for c in idempotency_key)
+    ):
+        return jsonify({
+            "error": "Idempotency-Key must be at most 128 visible ASCII characters."
+        }), 400
+
+    def _existing_payment():
+        if idempotency_key:
+            found = Payment.query.filter_by(
+                tenant_id=tenant.id, idempotency_key=idempotency_key).first()
+            if found is not None:
+                return found
+        if reference:
+            found = Payment.query.filter_by(
+                tenant_id=tenant.id, reference=reference).first()
+            # Only Daraja-origin payments (TransID references) dedupe:
+            # free-form manual references may legitimately repeat.
+            if found is not None and (found.idempotency_key or "").startswith("mpesa"):
+                return found
+        return None
+
+    existing = _existing_payment()
+    if existing is not None:
+        return jsonify({
+            "message": "Payment recorded successfully.",
+            "payment": _payment_to_dict(existing),
+        }), 200
+
     payment = Payment(
         tenant_id=tenant.id,
         amount=amount,
         currency=currency,
         method=method,
         reference=reference,
+        idempotency_key=idempotency_key,
     )
     receipt = Receipt(
         receipt_number=f"NF-{uuid4().hex.upper()}",
@@ -214,6 +250,16 @@ def record_payment():
     try:
         db.session.add(payment)
         db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        existing = _existing_payment()
+        if existing is not None:
+            return jsonify({
+                "message": "Payment recorded successfully.",
+                "payment": _payment_to_dict(existing),
+            }), 200
+        current_app.logger.exception("Payment recording failed")
+        return jsonify({"error": "Unable to record payment right now."}), 500
     except SQLAlchemyError:
         db.session.rollback()
         current_app.logger.exception("Payment recording failed")

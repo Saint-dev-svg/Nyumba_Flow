@@ -121,7 +121,17 @@ def generate_subscription_invoice_for_landlord(landlord_id, business_date):
         due_date=period_end,
     )
     db.session.add(inv)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except Exception:
+        # Concurrent generation (endpoint + scheduler): the unique
+        # period constraint kept exactly one invoice — return it.
+        db.session.rollback()
+        existing = SubscriptionInvoice.query.filter_by(
+            subscription_id=sub.id, period_start=period_start, period_end=period_end).first()
+        if existing is None:
+            raise
+        return existing, False, None
     return inv, True, None
 
 
@@ -151,7 +161,18 @@ def pay_invoice(invoice_id):
         return jsonify({"error": "Subscription invoice not found."}), 404
     if inv.status == "paid":
         return jsonify({"invoice": _inv_dict(inv)}), 200
+    if inv.status == "void":
+        return jsonify({"error": "Void subscription invoices cannot be paid."}), 409
     data = request.get_json(silent=True) or {}
+    reference = data.get("reference") or None
+    if reference:
+        duplicate = SubscriptionInvoice.query.filter(
+            SubscriptionInvoice.subscription_id == sub.id,
+            SubscriptionInvoice.reference == reference,
+            SubscriptionInvoice.id != inv.id,
+        ).first()
+        if duplicate is not None:
+            return jsonify({"error": "This payment reference has already been used."}), 409
     try:
         amount = Decimal(str(data.get("amount")))
     except Exception:

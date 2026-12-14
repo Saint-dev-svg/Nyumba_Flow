@@ -256,6 +256,7 @@ function MeterReadingAndBillingPanel({
   )
 }
 
+// eslint-disable-next-line react-refresh/only-export-components -- hook shared with App.jsx alongside the component
 export function useInvoiceWorkspaceData() {
   const [data, setData] = useState({ loading: true, invoices: [], leases: [], tenants: [], properties: [], units: [], error: '' })
   const [retryCount, setRetryCount] = useState(0)

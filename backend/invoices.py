@@ -346,6 +346,8 @@ def issue_invoice(invoice_id):
         return jsonify({"error": "Invoice not found."}), 404
     if invoice.status != "draft":
         return jsonify({"error": "Only draft invoices can be issued."}), 409
+    if not invoice.lease.is_active:
+        return jsonify({"error": "Cannot issue an invoice for an inactive lease."}), 409
 
     invoice.status = "issued"
     invoice.issued_at = datetime.now(timezone.utc)
@@ -358,6 +360,42 @@ def issue_invoice(invoice_id):
 
     return jsonify({
         "message": "Invoice issued successfully.",
+        "invoice": _invoice_to_dict(invoice),
+    }), 200
+
+
+@invoices_bp.post("/<int:invoice_id>/void")
+@jwt_required()
+def void_invoice(invoice_id):
+    """Void a draft or issued invoice (M1). Paid/void invoices stay final."""
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+
+    invoice = _owned_invoices(landlord_id).filter(Invoice.id == invoice_id).first()
+    if invoice is None:
+        return jsonify({"error": "Invoice not found."}), 404
+    if invoice.status == "void":
+        return jsonify({"error": "Invoice is already void."}), 409
+    # Refuse to void an invoice with allocated payments: the money trail
+    # must be reversed explicitly, not erased by voiding the bill.
+    from models import PaymentAllocation
+    allocated = PaymentAllocation.query.filter(
+        PaymentAllocation.charge_id.in_([c.id for c in invoice.charges])
+    ).first() if invoice.charges else None
+    if allocated is not None:
+        return jsonify({"error": "Cannot void an invoice with allocated payments."}), 409
+
+    invoice.status = "void"
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Invoice voiding failed")
+        return jsonify({"error": "Unable to void invoice right now."}), 500
+
+    return jsonify({
+        "message": "Invoice voided successfully.",
         "invoice": _invoice_to_dict(invoice),
     }), 200
 

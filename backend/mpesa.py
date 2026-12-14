@@ -272,15 +272,28 @@ def _callback_is_verified():
     return True
 
 
-def _open_charges_for_lease(lease_id):
-    invoices = Invoice.query.filter_by(lease_id=lease_id, status="issued").order_by(Invoice.period_start, Invoice.id).all()
+def _open_charges_for_lease(lease_id, *, lock=False):
+    """Open (charge, balance) pairs oldest-first for a lease.
+
+    With lock=True the charge rows are SELECT…FOR UPDATE locked in a
+    stable order: a concurrent auto-post/review allocation against the
+    same lease waits, then re-reads balances after the winner commits
+    (M1 race fix — manual allocation already locked this way).
+    """
+    query = (
+        Charge.query
+        .join(Invoice, Charge.invoice_id == Invoice.id)
+        .filter(Invoice.lease_id == lease_id, Invoice.status == "issued")
+        .order_by(Invoice.period_start, Invoice.id, Charge.id)
+    )
+    if lock:
+        query = query.with_for_update(of=Charge)
     result = []
-    for invoice in invoices:
-        for charge in sorted(invoice.charges, key=lambda c: c.id):
-            paid = sum((Decimal(a.amount) for a in charge.allocations), Decimal("0.00"))
-            balance = Decimal(charge.amount) - paid
-            if balance > 0:
-                result.append((charge, balance))
+    for charge in query.all():
+        paid = sum((Decimal(a.amount) for a in charge.allocations), Decimal("0.00"))
+        balance = Decimal(charge.amount) - paid
+        if balance > 0:
+            result.append((charge, balance))
     return result
 
 
@@ -400,7 +413,7 @@ def _persist_callback(configuration, payload, verified=None):
     try:
         db.session.flush()
         if not errors:
-            open_charges = _open_charges_for_lease(lease.id)
+            open_charges = _open_charges_for_lease(lease.id, lock=True)
             total_open = sum((b for _, b in open_charges), Decimal("0.00"))
             if open_charges and total_open == amount:
                 _create_payment_with_allocations(lease.tenant_id, amount, transaction_id, open_charges, f"mpesa:{transaction_id}", transaction=transaction)
@@ -661,9 +674,12 @@ def daraja_c2b_confirmation(configuration_id):
     return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"}), 200
 
 
-def _owned_transaction(transaction_id, landlord_id):
-    return (MpesaCallbackTransaction.query.join(PropertyPayBillConfiguration, MpesaCallbackTransaction.paybill_configuration_id == PropertyPayBillConfiguration.id)
-        .filter(MpesaCallbackTransaction.id == transaction_id, PropertyPayBillConfiguration.property.has(owner_id=landlord_id)).first())
+def _owned_transaction(transaction_id, landlord_id, *, lock=False):
+    query = (MpesaCallbackTransaction.query.join(PropertyPayBillConfiguration, MpesaCallbackTransaction.paybill_configuration_id == PropertyPayBillConfiguration.id)
+        .filter(MpesaCallbackTransaction.id == transaction_id, PropertyPayBillConfiguration.property.has(owner_id=landlord_id)))
+    if lock:
+        query = query.with_for_update(of=MpesaCallbackTransaction)
+    return query.first()
 
 
 @mpesa_bp.post("/api/mpesa/transactions/<int:transaction_id>/allocate")
@@ -672,19 +688,27 @@ def allocate_review_transaction(transaction_id):
     landlord_id = get_current_landlord_id()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    transaction = _owned_transaction(transaction_id, landlord_id)
+    transaction = _owned_transaction(transaction_id, landlord_id, lock=True)
     if transaction is None:
         return jsonify({"error": "M-Pesa transaction not found."}), 404
-    if transaction.processing_status == "posted":
-        return jsonify({"error": "Transaction already posted.", "transaction": _transaction_dict(transaction)}), 409
-    if transaction.processing_status != "review" or not transaction.lease_id or transaction.amount is None:
-        return jsonify({"error": "Transaction is not in the review queue."}), 409
     key = (request.headers.get("Idempotency-Key") or "").strip()
     if not key or len(key) > 128:
         return jsonify({"error": "A valid Idempotency-Key header is required."}), 400
+    if transaction.processing_status == "posted":
+        # Idempotent replay: same key that posted this transaction
+        # returns its outcome instead of a 409.
+        prior = PaymentAllocationRequest.query.filter_by(
+            payment_id=transaction.payment_id,
+            idempotency_key=f"mpesa-review:{transaction.id}:{key}",
+        ).first() if transaction.payment_id else None
+        if prior is not None:
+            return jsonify({"transaction": _transaction_dict(transaction), "payment_id": transaction.payment_id}), 200
+        return jsonify({"error": "Transaction already posted.", "transaction": _transaction_dict(transaction)}), 409
+    if transaction.processing_status not in ("review", "exception") or not transaction.lease_id or transaction.amount is None:
+        return jsonify({"error": "Transaction is not in the review queue."}), 409
     data = request.get_json(silent=True) or {}
     lease = db.session.get(Lease, transaction.lease_id)
-    open_map = {c.id: (c, b) for c, b in _open_charges_for_lease(lease.id)}
+    open_map = {c.id: (c, b) for c, b in _open_charges_for_lease(lease.id, lock=True)}
     requested = data.get("allocations")
     if requested is None:
         allocations = [(c, b) for c, b in open_map.values() if b <= Decimal(transaction.amount)]
@@ -708,6 +732,8 @@ def allocate_review_transaction(transaction_id):
             seen_charge_ids.add(item["charge_id"])
             try: amt = Decimal(str(item.get("amount")))
             except Exception: return jsonify({"error": "Invalid allocation amount."}), 400
+            if not amt.is_finite() or amt.as_tuple().exponent < -2:
+                return jsonify({"error": "Invalid allocation amount."}), 400
             if amt <= 0 or amt > open_map[item["charge_id"]][1]:
                 return jsonify({"error": "Allocation exceeds charge balance."}), 409
             allocations.append((open_map[item["charge_id"]][0], amt))
@@ -731,13 +757,56 @@ def reject_review_transaction(transaction_id):
     landlord_id = get_current_landlord_id()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    transaction = _owned_transaction(transaction_id, landlord_id)
+    transaction = _owned_transaction(transaction_id, landlord_id, lock=True)
     if transaction is None:
         return jsonify({"error": "M-Pesa transaction not found."}), 404
     if transaction.processing_status not in ("review", "exception", "matched"):
         return jsonify({"error": "Transaction cannot be rejected in its current state."}), 409
     transaction.processing_status = "rejected"; transaction.audit_action = "landlord_review_reject"; transaction.processed_at = datetime.now(timezone.utc)
     record_audit(landlord_id, landlord_id, "mpesa_review_reject", "mpesa_callback_transaction", transaction.id, {"provider_transaction_id": transaction.provider_transaction_id})
+    db.session.commit()
+    return jsonify({"transaction": _transaction_dict(transaction)}), 200
+
+
+@mpesa_bp.post("/api/mpesa/transactions/<int:transaction_id>/assign")
+@jwt_required()
+def assign_review_transaction(transaction_id):
+    """Attach an exception-queue payment to a lease (recovery path, M1).
+
+    Landlord assigns the correct lease (e.g. after a mistyped unit
+    reference); the transaction moves to the review queue for
+    allocation. Audited; posted/rejected transactions cannot move.
+    """
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    transaction = _owned_transaction(transaction_id, landlord_id, lock=True)
+    if transaction is None:
+        return jsonify({"error": "M-Pesa transaction not found."}), 404
+    if transaction.processing_status != "exception":
+        return jsonify({"error": "Only exception transactions can be assigned."}), 409
+    data = request.get_json(silent=True) or {}
+    lease_id = data.get("lease_id")
+    if isinstance(lease_id, bool) or not isinstance(lease_id, int) or lease_id <= 0:
+        return jsonify({"error": "lease_id is required."}), 400
+    lease = (
+        Lease.query.join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .filter(Lease.id == lease_id, Property.owner_id == landlord_id).first()
+    )
+    if lease is None:
+        return jsonify({"error": "Lease not found."}), 404
+    unit = lease.unit
+    transaction.lease_id = lease.id
+    transaction.unit_id = unit.id
+    transaction.property_id = unit.property_id
+    transaction.audit_action = "landlord_assign_lease"
+    record_audit(landlord_id, landlord_id, "mpesa_assign_lease",
+                 "mpesa_callback_transaction", transaction.id,
+                 {"lease_id": lease.id, "previous_exception": transaction.exception_reason})
+    if transaction.amount is not None:
+        transaction.processing_status = "review"
+        transaction.exception_reason = None
     db.session.commit()
     return jsonify({"transaction": _transaction_dict(transaction)}), 200
 

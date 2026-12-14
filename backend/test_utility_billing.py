@@ -208,7 +208,9 @@ def test_utility_rates_are_property_scoped_and_updates_persist(app, cleanup_reco
     assert reread.get_json()["settings"]["garbage_fee"] == "325.00"
 
 
-def test_missing_reading_skips_both_invoices_and_retry_creates_drafts_once(app, cleanup_records):
+def test_missing_reading_skips_utilities_but_creates_rent_and_retry_completes(app, cleanup_records):
+    # M1: missing reading blocks UTILITIES only; the rent draft is still
+    # created, and entering the reading afterwards completes the pair.
     with app.app_context():
         landlord_id, property_id, _, unit_id, lease_id = create_setup(cleanup_records)
         headers = headers_for(landlord_id)
@@ -238,13 +240,15 @@ def test_missing_reading_skips_both_invoices_and_retry_creates_drafts_once(app, 
     created_body = generated.get_json()
     retry_body = retried.get_json()
     assert missing.status_code == 200
-    assert missing_body["created_count"] == 0
+    assert missing_body["created_count"] == 1
+    assert {entry["purpose"] for entry in missing_body["created_invoices"]} == {"rent"}
     assert missing_body["needs_readings"][0]["reason"] == "missing"
-    assert created_body["created_count"] == 2
-    assert created_body["already_existing_count"] == 0
+    assert created_body["created_count"] == 1
+    assert {entry["purpose"] for entry in created_body["created_invoices"]} == {"utilities"}
+    assert created_body["already_existing_count"] == 1
     assert retry_body["created_count"] == 0
     assert retry_body["already_existing_count"] == 2
-    assert {entry["purpose"] for entry in created_body["created_invoices"]} == {"rent", "utilities"}
+    assert {entry["purpose"] for entry in created_body["created_invoices"]} == {"utilities"}
     with app.app_context():
         invoices = Invoice.query.filter_by(lease_id=lease_id).order_by(Invoice.purpose).all()
         assert len(invoices) == 2
