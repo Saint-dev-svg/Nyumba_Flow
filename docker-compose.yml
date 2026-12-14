@@ -11,15 +11,22 @@ services:
       test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-nyumbaflow}"]
       interval: 5s
       retries: 10
+    networks:
+      - appnet
 
   backend:
     build: ./backend
     env_file: .env
     environment:
       DB_HOST: db
+      # nginx (frontend) is the single trusted proxy; its static IP below
+      # must match DARAJA_TRUSTED_PROXY_IPS. Individual IPs only, no CIDR.
+      DARAJA_TRUSTED_PROXY_IPS: ${DARAJA_TRUSTED_PROXY_IPS:-172.28.10.10}
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - appnet
     command: >-
       sh -c "flask --app app.py db upgrade &&
       gunicorn --bind 0.0.0.0:5000 --workers 2 app:app"
@@ -30,6 +37,20 @@ services:
       - backend
     ports:
       - "${FRONTEND_PORT:-80}:80"
+    networks:
+      appnet:
+        ipv4_address: 172.28.10.10
 
 volumes:
   pgdata:
+
+# Dedicated network with an explicit subnet so the nginx frontend has a
+# STABLE internal IP (172.28.10.10) that DARAJA_TRUSTED_PROXY_IPS can
+# trust across container recreations. Verify 172.28.10.0/24 does not
+# conflict with other networks on the host before deploying
+# (docker network ls / docker network inspect).
+networks:
+  appnet:
+    ipam:
+      config:
+        - subnet: 172.28.10.0/24
