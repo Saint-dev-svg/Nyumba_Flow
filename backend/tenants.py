@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import joinedload, selectinload
 
 from extensions import db
+from pagination import page_fields, paginate
 from models import Charge, Invoice, Lease, Payment, PaymentAllocation, Property, Tenant, Unit
 from authorization import get_current_landlord_id
 
@@ -435,15 +436,15 @@ def list_tenants():
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
 
-    tenants = (
+    query = (
         Tenant.query
         .filter_by(owner_id=landlord_id)
         .order_by(Tenant.created_at.desc(), Tenant.id.desc())
-        .all()
     )
+    tenants, total, page, per_page = paginate(query, request.args)
     return jsonify({
         "tenants": [_tenant_to_dict(tenant) for tenant in tenants],
-        "count": len(tenants),
+        **page_fields(total, page, per_page),
     }), 200
 
 
@@ -489,4 +490,64 @@ def update_tenant(tenant_id):
     return jsonify({
         "message": "Tenant updated successfully.",
         "tenant": _tenant_to_dict(tenant),
+    }), 200
+
+
+@tenants_bp.get("/<int:tenant_id>/export")
+@jwt_required()
+def export_tenant_data(tenant_id):
+    """Data-subject access bundle for one tenant (M8 Stage 8).
+
+    Landlord-scoped: returns everything NyumbaFlow holds about this
+    tenant (record, leases, invoices with charges, payments with
+    allocations, receipts, and message history) for fulfilling
+    access/correction requests under the Kenya DPA. See docs/privacy.md.
+    """
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    tenant = Tenant.query.filter_by(id=tenant_id, owner_id=landlord_id).first()
+    if tenant is None:
+        return jsonify({"error": "Tenant not found."}), 404
+    from invoices import _invoice_to_dict
+    from models import MessageLog
+    leases = Lease.query.filter_by(tenant_id=tenant.id).order_by(Lease.start_date, Lease.id).all()
+    lease_ids = [lease.id for lease in leases]
+    invoices = (
+        Invoice.query.filter(Invoice.lease_id.in_(lease_ids or [-1]))
+        .order_by(Invoice.period_start, Invoice.id).all()
+    ) if lease_ids else []
+    payments = (
+        Payment.query.filter_by(tenant_id=tenant.id)
+        .order_by(Payment.received_at, Payment.id).all()
+    )
+    messages = (
+        MessageLog.query.filter_by(tenant_id=tenant.id)
+        .order_by(MessageLog.created_at, MessageLog.id).all()
+    )
+    return jsonify({
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "tenant": _tenant_to_dict(tenant),
+        "leases": [{
+            "id": lease.id, "unit_id": lease.unit_id, "tenant_id": lease.tenant_id,
+            "start_date": lease.start_date.isoformat(),
+            "end_date": lease.end_date.isoformat() if lease.end_date else None,
+            "monthly_rent": str(lease.monthly_rent), "is_active": lease.is_active,
+        } for lease in leases],
+        "invoices": [_invoice_to_dict(invoice) for invoice in invoices],
+        "payments": [{
+            "id": p.id, "amount": str(p.amount), "currency": p.currency,
+            "method": p.method, "reference": p.reference,
+            "received_at": p.received_at.isoformat(),
+            "receipt_number": p.receipt.receipt_number if p.receipt else None,
+            "allocations": [{
+                "charge_id": a.charge_id, "amount": str(a.amount),
+            } for a in p.allocations],
+        } for p in payments],
+        "messages": [{
+            "id": m.id, "channel": m.channel, "template": m.template,
+            "recipient": m.recipient, "status": m.status, "body": m.body,
+            "created_at": m.created_at.isoformat(),
+            "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+        } for m in messages],
     }), 200

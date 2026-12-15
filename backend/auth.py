@@ -10,6 +10,7 @@ from flask_jwt_extended import (
 )
 
 from extensions import db
+from pagination import page_fields, paginate
 from mailer import send_password_reset_email
 from models import PasswordResetToken, Subscription, User
 from rate_limit import auth_limiter
@@ -39,9 +40,30 @@ def _too_many(key, limit, window):
     return not auth_limiter.allow(key, limit, window)
 
 
+def _client_ip():
+    """Rate-limit identity IP.
+
+    Behind the trusted nginx frontend, remote_addr is the proxy for
+    everyone — use X-Real-IP / last X-Forwarded-For hop ONLY when the
+    immediate peer is an explicitly trusted proxy (same config as
+    Daraja callback verification); otherwise the peer address.
+    """
+    remote = request.remote_addr or ""
+    trusted_raw = current_app.config.get("DARAJA_TRUSTED_PROXY_IPS") or ""
+    trusted = {part.strip() for part in str(trusted_raw).split(",") if part.strip()}
+    if remote in trusted:
+        real_ip = (request.headers.get("X-Real-IP") or "").strip()
+        if real_ip:
+            return real_ip
+        forwarded = [part.strip() for part in (request.headers.get("X-Forwarded-For") or "").split(",") if part.strip()]
+        if forwarded:
+            return forwarded[-1]
+    return remote
+
+
 @auth_bp.post("/register")
 def register():
-    if _too_many(f"register:{request.remote_addr}", 20, 3600):
+    if _too_many(f"register:{_client_ip()}", 20, 3600):
         return jsonify({"error": "Too many registration attempts. Try again later."}), 429
     data = request.get_json(silent=True)
 
@@ -165,7 +187,7 @@ def login():
             }
         ), 400
 
-    if _too_many(f"login:{request.remote_addr}:{email}", 10, 60):
+    if _too_many(f"login:{_client_ip()}:{email}", 10, 60):
         return jsonify({"error": "Too many login attempts. Try again shortly."}), 429
 
     user = User.query.filter(
@@ -226,7 +248,7 @@ def password_reset_request():
     if not isinstance(email, str):
         return generic
     email = email.strip().lower()
-    if _too_many(f"pwreset:{request.remote_addr}:{email}", 5, 3600):
+    if _too_many(f"pwreset:{_client_ip()}:{email}", 5, 3600):
         return generic
     user = User.query.filter(func.lower(User.email) == email).first()
     if user is None:
@@ -338,8 +360,9 @@ def list_managers():
     landlord_id = require_landlord_account()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    managers = User.query.filter_by(role="manager", landlord_id=landlord_id).order_by(User.id).all()
-    return jsonify({"managers": [_manager_dict(m) for m in managers], "count": len(managers)}), 200
+    query = User.query.filter_by(role="manager", landlord_id=landlord_id).order_by(User.id)
+    managers, total, page, per_page = paginate(query, request.args)
+    return jsonify({"managers": [_manager_dict(m) for m in managers], **page_fields(total, page, per_page)}), 200
 
 
 @auth_bp.patch("/managers/<int:manager_id>")

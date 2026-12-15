@@ -7,6 +7,7 @@ from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 
 from extensions import db
+from pagination import page_fields, paginate
 from models import Lease, Property, Tenant, Unit
 from authorization import get_current_landlord_id
 
@@ -155,14 +156,14 @@ def list_leases():
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
 
-    leases = (
+    query = (
         _owned_lease_query(landlord_id)
         .order_by(Lease.start_date.desc(), Lease.id.desc())
-        .all()
     )
+    leases, total, page, per_page = paginate(query, request.args)
     return jsonify({
         "leases": [_lease_to_dict(lease) for lease in leases],
-        "count": len(leases),
+        **page_fields(total, page, per_page),
     }), 200
 
 

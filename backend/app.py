@@ -1,4 +1,8 @@
+import logging
 import os
+import re
+import sys
+import uuid
 from datetime import timedelta
 
 from extensions import db
@@ -25,6 +29,58 @@ from platform_callbacks import platform_callbacks_bp
 from tenant_portal import tenant_portal_bp
 from utility_billing import utility_billing_bp
 
+
+_REDACT_PATTERNS = [
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(password|secret|token|api[_-]?key)(\s*[:=]\s*)\S+"), r"\1\2[REDACTED]"),
+]
+
+
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        text = super().format(record)
+        for pattern, repl in _REDACT_PATTERNS:
+            text = pattern.sub(repl, text)
+        return text
+
+
+class _RequestIdFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            from flask import g, has_app_context
+            record.request_id = getattr(g, "request_id", "-") if has_app_context() else "-"
+        except Exception:
+            record.request_id = "-"
+        return True
+
+
+def _configure_logging(app):
+    level_name = (os.getenv("LOG_LEVEL") or "INFO").upper()
+    level = getattr(logging, level_name, logging.INFO)
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(_RedactingFormatter(
+        "%(asctime)s level=%(levelname)s logger=%(name)s rid=%(request_id)s %(message)s"
+    ))
+    handler.addFilter(_RequestIdFilter())
+    root = logging.getLogger()
+    root.handlers = [handler]
+    root.setLevel(level)
+    app.logger.setLevel(level)
+
+    @app.before_request
+    def _assign_request_id():
+        from flask import g, request
+        incoming = (request.headers.get("X-Request-Id") or "").strip()
+        g.request_id = incoming[:64] if incoming and all(c.isalnum() or c in "-_" for c in incoming) else uuid.uuid4().hex[:16]
+
+    @app.after_request
+    def _echo_request_id(response):
+        from flask import g
+        if getattr(g, "request_id", None):
+            response.headers.setdefault("X-Request-Id", g.request_id)
+        return response
+
+
 load_dotenv()
 
 
@@ -42,6 +98,7 @@ def create_app(test_config=None):
 
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+    app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024  # 1 MiB request cap (M8)
     app.config["JWT_SECRET_KEY"] = os.getenv("JWT_SECRET_KEY")
     app.config["JWT_ACCESS_TOKEN_EXPIRES"] = 3600
     app.config["JWT_REFRESH_TOKEN_EXPIRES"] = timedelta(days=30)
@@ -106,6 +163,7 @@ def create_app(test_config=None):
             "configure DARAJA_CALLBACK_IP_ALLOWLIST and/or DARAJA_CALLBACK_SHARED_SECRET instead."
         )
 
+    _configure_logging(app)
     db.init_app(app)
     jwt = JWTManager(app)
     Migrate(app, db)
@@ -159,6 +217,30 @@ def create_app(test_config=None):
                 "status": "error",
                 "message": "Database connection failed. Check the backend logs."
             }), 500
+
+    @app.get("/api/openapi.json")
+    def openapi_spec():
+        """Minimal OpenAPI 3 spec generated from the live route map (M8)."""
+        paths = {}
+        for rule in sorted(app.url_map.iter_rules(), key=lambda r: str(r)):
+            if rule.endpoint == "static" or not str(rule).startswith("/api"):
+                continue
+            path = str(rule)
+            ops = {}
+            for method in sorted(rule.methods - {"HEAD", "OPTIONS"}):
+                ops[method.lower()] = {
+                    "summary": rule.endpoint,
+                    "responses": {"200": {"description": "OK"}, "400": {"description": "Bad request"},
+                                  "401": {"description": "Unauthorized"}, "403": {"description": "Forbidden"},
+                                  "404": {"description": "Not found"}, "409": {"description": "Conflict"}},
+                }
+            paths.setdefault(path, {}).update(ops)
+        return jsonify({
+            "openapi": "3.0.3",
+            "info": {"title": "NyumbaFlow API", "version": "1.0.0",
+                     "description": "Kenyan rental property management API. List endpoints accept ?page=&per_page= (per_page capped at 100) and return total/page/per_page alongside the existing count field."},
+            "paths": paths,
+        })
 
     return app
 

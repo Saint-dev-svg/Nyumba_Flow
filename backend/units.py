@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 
 from authorization import get_current_landlord_id
 from extensions import db
+from pagination import page_fields, paginate
 from models import Property, Unit
 
 
@@ -132,16 +133,16 @@ def list_units(property_id):
     if property_obj is None:
         return jsonify({"error": "Property not found."}), 404
 
-    units = (
+    query = (
         Unit.query
         .filter_by(property_id=property_obj.id)
         .order_by(Unit.unit_number.asc(), Unit.id.asc())
-        .all()
     )
+    units, total, page, per_page = paginate(query, request.args)
 
     return jsonify({
         "units": [unit_to_dict(unit) for unit in units],
-        "count": len(units),
+        **page_fields(total, page, per_page),
     }), 200
 
 

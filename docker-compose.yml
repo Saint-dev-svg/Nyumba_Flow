@@ -36,8 +36,11 @@ services:
       # nginx (frontend) is the single trusted proxy; its static IP below
       # must match DARAJA_TRUSTED_PROXY_IPS. Individual IPs only, no CIDR.
       DARAJA_TRUSTED_PROXY_IPS: ${DARAJA_TRUSTED_PROXY_IPS:-172.28.10.10}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks:
       - appnet
@@ -55,6 +58,22 @@ services:
       sh -c "flask --app app.py db upgrade &&
       gunicorn --bind 0.0.0.0:5000 --workers 2 app:app"
 
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+    networks:
+      - appnet
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
   scheduler:
     build: ./backend
     restart: unless-stopped
@@ -63,8 +82,11 @@ services:
     environment:
       DB_HOST: db
       DARAJA_TRUSTED_PROXY_IPS: ${DARAJA_TRUSTED_PROXY_IPS:-172.28.10.10}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     depends_on:
       db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       backend:
         condition: service_healthy

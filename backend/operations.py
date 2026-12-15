@@ -10,6 +10,7 @@ from flask_jwt_extended import jwt_required
 
 from authorization import get_current_landlord_id
 from extensions import db
+from pagination import page_fields, paginate
 from mailer import send_email
 from models import (
     Charge, Deposit, Expense, Invoice, Lease, MaintenanceRequest, Payment,
@@ -77,13 +78,14 @@ def list_deposits():
     landlord_id = _scope()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    rows = (
+    query = (
         Deposit.query.join(Lease, Deposit.lease_id == Lease.id)
         .join(Unit, Lease.unit_id == Unit.id).join(Property, Unit.property_id == Property.id)
         .filter(Property.owner_id == landlord_id)
-        .order_by(Deposit.created_at.desc()).all()
+        .order_by(Deposit.created_at.desc())
     )
-    return jsonify({"deposits": [_deposit_dict(d) for d in rows], "count": len(rows)}), 200
+    rows, total, page, per_page = paginate(query, request.args)
+    return jsonify({"deposits": [_deposit_dict(d) for d in rows], **page_fields(total, page, per_page)}), 200
 
 
 @operations_bp.patch("/api/operations/deposits/<int:deposit_id>")
@@ -175,12 +177,13 @@ def list_expenses():
     landlord_id = _scope()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    rows = (
+    query = (
         Expense.query.join(Property, Expense.property_id == Property.id)
         .filter(Property.owner_id == landlord_id)
-        .order_by(Expense.incurred_on.desc(), Expense.id.desc()).all()
+        .order_by(Expense.incurred_on.desc(), Expense.id.desc())
     )
-    return jsonify({"expenses": [_expense_dict(e) for e in rows], "count": len(rows)}), 200
+    rows, total, page, per_page = paginate(query, request.args)
+    return jsonify({"expenses": [_expense_dict(e) for e in rows], **page_fields(total, page, per_page)}), 200
 
 
 # --- Maintenance ---
@@ -232,12 +235,13 @@ def list_maintenance():
     landlord_id = _scope()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    rows = (
+    query = (
         MaintenanceRequest.query.join(Property, MaintenanceRequest.property_id == Property.id)
         .filter(Property.owner_id == landlord_id)
-        .order_by(MaintenanceRequest.created_at.desc()).all()
+        .order_by(MaintenanceRequest.created_at.desc())
     )
-    return jsonify({"requests": [_maint_dict(m) for m in rows], "count": len(rows)}), 200
+    rows, total, page, per_page = paginate(query, request.args)
+    return jsonify({"requests": [_maint_dict(m) for m in rows], **page_fields(total, page, per_page)}), 200
 
 
 @operations_bp.patch("/api/operations/maintenance/<int:request_id>")

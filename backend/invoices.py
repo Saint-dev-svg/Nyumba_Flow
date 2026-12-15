@@ -7,6 +7,7 @@ from flask_jwt_extended import jwt_required
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from extensions import db
+from pagination import page_fields, paginate
 from billing_settings import get_or_create_landlord_billing_settings
 from models import (
     Charge,
@@ -320,17 +321,17 @@ def list_invoices():
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
 
-    invoices = (
+    query = (
         _owned_invoices(landlord_id)
         .order_by(
             Invoice.period_start.desc(),
             Invoice.id.desc(),
         )
-        .all()
     )
+    invoices, total, page, per_page = paginate(query, request.args)
     return jsonify({
         "invoices": [_invoice_to_dict(invoice) for invoice in invoices],
-        "count": len(invoices),
+        **page_fields(total, page, per_page),
     }), 200
 
 

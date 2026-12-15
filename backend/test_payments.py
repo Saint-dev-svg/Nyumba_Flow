@@ -907,7 +907,9 @@ def test_empty_payment_history_returns_empty_list(app, cleanup_records):
         response = client.get("/api/payments", headers=headers)
 
     assert response.status_code == 200
-    assert response.get_json() == {"payments": [], "count": 0}
+    assert response.get_json() == {
+        "payments": [], "count": 0, "total": 0, "page": 1, "per_page": 100,
+    }
 
 
 def test_get_payment_returns_details_and_allocation_history(app, cleanup_records):

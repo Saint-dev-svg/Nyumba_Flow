@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 
 from authorization import get_current_landlord_id
 from extensions import db
+from pagination import page_fields, paginate
 from models import Property, PropertyUtilitySettings
 
 
@@ -92,19 +93,19 @@ def list_properties():
             "error": "An authenticated landlord account is required."
         }), 403
 
-    properties = (
+    query = (
         Property.query
         .filter_by(owner_id=owner_id)
         .order_by(Property.created_at.desc(), Property.id.desc())
-        .all()
     )
+    properties, total, page, per_page = paginate(query, request.args)
 
     return jsonify({
         "properties": [
             property_to_dict(property)
             for property in properties
         ],
-        "count": len(properties),
+        **page_fields(total, page, per_page),
     }), 200
 
 

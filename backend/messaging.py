@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 from authorization import get_current_landlord_id
 from extensions import db
+from pagination import page_fields, paginate
 from models import Charge, Invoice, Lease, MessageLog, PaymentAllocation, Tenant, Unit, Property
 from sqlalchemy import func, or_
 
@@ -316,13 +317,12 @@ def list_message_logs():
     landlord_id = get_current_landlord_id()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    logs = (
+    query = (
         MessageLog.query.filter_by(landlord_id=landlord_id)
         .order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
-        .limit(200)
-        .all()
     )
-    return jsonify({"messages": [_log_dict(l) for l in logs], "count": len(logs)}), 200
+    logs, total, page, per_page = paginate(query, request.args)
+    return jsonify({"messages": [_log_dict(l) for l in logs], **page_fields(total, page, per_page)}), 200
 
 
 def _paid_by_charge_subquery():

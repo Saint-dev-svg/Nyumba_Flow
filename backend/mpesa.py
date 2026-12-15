@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from authorization import get_current_landlord_id
 from extensions import db
+from pagination import page_fields, paginate
 from mpesa_registration import (
     DarajaRegistrationAuthenticationError,
     DarajaRegistrationConfigurationError,
@@ -842,21 +843,17 @@ def list_mpesa_transactions():
             return jsonify({"error": "Unsupported transaction status."}), 400
         query = query.filter_by(processing_status=status)
 
-    transactions = (
-        query
-        .order_by(
-            MpesaCallbackTransaction.received_at.desc(),
-            MpesaCallbackTransaction.id.desc(),
-        )
-        .limit(200)
-        .all()
+    query = query.order_by(
+        MpesaCallbackTransaction.received_at.desc(),
+        MpesaCallbackTransaction.id.desc(),
     )
+    transactions, total, page, per_page = paginate(query, request.args)
     return jsonify({
         "transactions": [
             _transaction_dict(transaction)
             for transaction in transactions
         ],
-        "count": len(transactions),
+        **page_fields(total, page, per_page),
     }), 200
 
 

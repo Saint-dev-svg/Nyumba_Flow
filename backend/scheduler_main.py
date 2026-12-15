@@ -98,6 +98,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="scheduler_main")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("loop", help="run the continuous tick loop (default)")
+    sub.add_parser("status", help="print recent job runs and outbox backlog counts")
     run_once = sub.add_parser("run-once", help="execute one job occurrence and exit")
     run_once.add_argument("job", choices=sorted(JOB_REGISTRY))
     run_once.add_argument("--date", type=_parse_date, default=None,
@@ -109,6 +110,25 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
     with app.app_context():
+        if args.command == "status":
+            from models import MessageLog, ScheduledJobRun
+            recent = (
+                ScheduledJobRun.query.order_by(ScheduledJobRun.created_at.desc())
+                .limit(10).all()
+            )
+            backlog = {}
+            for status in ("queued", "failed"):
+                backlog[status] = MessageLog.query.filter_by(status=status).count()
+            print(json.dumps({
+                "recent_runs": [{
+                    "job": r.job_name, "scheduled_for": r.scheduled_for.isoformat(),
+                    "status": r.status, "started_at": r.started_at.isoformat() if r.started_at else None,
+                    "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+                    "counts": r.counts, "error": r.error,
+                } for r in recent],
+                "message_backlog": backlog,
+            }, indent=2))
+            return 0
         if args.command == "run-once":
             business_date = args.date or datetime.now(BUSINESS_TIMEZONE).date()
             # Monthly subscription occurrence is keyed by its period start.

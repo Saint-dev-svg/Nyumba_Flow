@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import selectinload
 
 from extensions import db
+from pagination import page_fields, paginate
 from authorization import get_current_landlord_id
 from models import (
     Charge,
@@ -446,18 +447,18 @@ def list_payments():
             "error": "An authenticated landlord account is required."
         }), 403
 
-    payments = (
+    query = (
         Payment.query
         .join(Tenant, Payment.tenant_id == Tenant.id)
         .filter(Tenant.owner_id == landlord_id)
         .order_by(Payment.received_at.desc(), Payment.id.desc())
         .options(*_payment_history_options())
-        .all()
     )
+    payments, total, page, per_page = paginate(query, request.args)
 
     return jsonify({
         "payments": [_payment_history_dict(payment) for payment in payments],
-        "count": len(payments),
+        **page_fields(total, page, per_page),
     }), 200
 
 
