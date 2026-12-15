@@ -4219,3 +4219,32 @@ button.nav-item {
 .text-button { min-height: 36px; display: inline-flex; align-items: center; }
 .tenant-notification-dismiss { min-width: 36px; min-height: 36px; }
 .remove-charge-button { min-height: 36px; }
+
+/* Operations page (UI refinement follow-up): card sections, form grids, list rows */
+.operations-page { display: flex; flex-direction: column; gap: var(--space-5); }
+.operations-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+}
+.operations-card > h3 { margin: 0 0 var(--space-4); font-size: var(--font-lg); color: var(--color-text); }
+.operations-form { margin-bottom: var(--space-4); }
+.operations-list { list-style: none; margin: 0; padding: 0; }
+.operations-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-4);
+  flex-wrap: wrap;
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-border);
+  font-size: var(--font-base);
+  color: var(--color-text-soft);
+}
+.operations-list li:first-child { border-top: none; }
+.operations-empty { color: var(--color-muted); margin: 0 0 var(--space-3); }
+@media (max-width: 620px) {
+  .operations-card { padding: var(--space-4); }
+  .operations-list li { flex-direction: column; align-items: flex-start; }
+}
