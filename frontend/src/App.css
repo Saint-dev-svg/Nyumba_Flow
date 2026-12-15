@@ -4259,3 +4259,16 @@ button.nav-item {
 /* Premium P1 utilities */
 .tabular { font-variant-numeric: tabular-nums; }
 .report-metric strong, .report-metric-grid strong, td { font-variant-numeric: tabular-nums; }
+
+/* Premium P2 dashboard charts/cards */
+.kpi-hero { background: var(--gradient-hero); border-color: transparent; color: #fff; }
+.kpi-hero span, .kpi-hero small { color: rgb(255 255 255 / 78%); }
+.kpi-hero strong { color: #fff; }
+.kpi-occupancy { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+.chart-sparkline { margin-top: var(--space-2); max-width: 100%; }
+.chart-donut-text { font-size: 15px; font-weight: 700; fill: var(--color-navy); }
+.chart-bar-row { display: grid; grid-template-columns: 110px 1fr 90px; gap: var(--space-3); align-items: center; margin: var(--space-2) 0; font-size: var(--font-sm); }
+.chart-bar-track { display: block; height: 10px; border-radius: 999px; background: var(--color-surface-warm); overflow: hidden; }
+.chart-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--gradient-accent); }
+.property-card { transition: transform 0.15s ease, box-shadow 0.15s ease; }
+.property-card:hover { transform: translateY(-1px); box-shadow: var(--shadow-lift); }

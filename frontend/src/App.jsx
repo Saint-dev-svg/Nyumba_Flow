@@ -5,6 +5,7 @@ import { apiRequest, getAccessToken } from './api/client.js'
 import { MAX_MONEY_CENTS, centsToMoney, currentBillingMonth, formatKes, moneyToCents } from './lib/money.js'
 import BillingSettingsPage from './BillingSettingsPage.jsx'
 import { PasswordResetForm, RegisterForm } from './AuthForms.jsx'
+import { Donut, Sparkline } from './components/charts.jsx'
 import OperationsPage from './OperationsPage.jsx'
 import SubscriptionPage from './SubscriptionPage.jsx'
 import TenantPortal from './TenantPortal.jsx'
@@ -226,6 +227,22 @@ function PropertyOverview({ refreshKey, onNavigate }) {
             apiRequest(`/api/reports/financial?month=${month}`, { authenticated: true }),
             apiRequest(`/api/reports/occupancy?month=${month}`, { authenticated: true }),
           ])
+          // Last 6 months of collections for the sparkline (best-effort).
+          const series = []
+          const cursor = new Date()
+          cursor.setDate(1)
+          const monthKeys = []
+          for (let i = 0; i < 6; i += 1) {
+            monthKeys.unshift(`${cursor.getFullYear()}-${String(cursor.getMonth() + 1).padStart(2, '0')}`)
+            cursor.setMonth(cursor.getMonth() - 1)
+          }
+          const settled = await Promise.allSettled(monthKeys.map((key) =>
+            apiRequest(`/api/reports/financial?month=${key}`, { authenticated: true })))
+          settled.forEach((entry) => {
+            series.push(entry.status === 'fulfilled'
+              ? Number(entry.value?.allocations_received_during_month?.total || 0)
+              : 0)
+          })
           if (isCurrent) {
             setKpis({
               overdueTotal: arrears?.summary?.total_overdue ?? '0.00',
@@ -234,6 +251,7 @@ function PropertyOverview({ refreshKey, onNavigate }) {
               occupancyRate: occupancy?.occupancy_rate_percent ?? null,
               occupiedUnits: occupancy?.occupied_units ?? 0,
               totalUnits: occupancy?.total_units ?? 0,
+              collectionSeries: series,
             })
           }
         } catch {
@@ -274,16 +292,20 @@ function PropertyOverview({ refreshKey, onNavigate }) {
 
       {kpis && !overview.loading && (
         <div className="report-metric-grid" aria-label="Portfolio highlights">
-          <article className="report-metric report-metric-emphasis">
+          <article className="report-metric report-metric-emphasis kpi-hero">
             <span>Overdue</span><strong>{formatKes(kpis.overdueTotal)}</strong>
             <small>{kpis.overdueTenants} tenant(s) overdue</small>
           </article>
           <article className="report-metric">
             <span>Collected this month</span><strong>{formatKes(kpis.collected)}</strong>
             <small>Allocations received</small>
+            {kpis.collectionSeries?.length > 1 && (
+              <Sparkline values={kpis.collectionSeries} label={`Collections trend, last 6 months: ${kpis.collectionSeries.join(', ')}`} />
+            )}
           </article>
-          <article className="report-metric">
-            <span>Occupancy</span><strong>{kpis.occupancyRate === null ? '—' : `${kpis.occupancyRate}%`}</strong>
+          <article className="report-metric kpi-occupancy">
+            <span>Occupancy</span>
+            <Donut percent={kpis.occupancyRate ?? 0} label={`Occupancy ${kpis.occupiedUnits} of ${kpis.totalUnits} units`} />
             <small>{kpis.occupiedUnits}/{kpis.totalUnits} units occupied</small>
           </article>
           {onNavigate && (
