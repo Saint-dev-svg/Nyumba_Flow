@@ -217,6 +217,8 @@ def test_financial_report_separates_monthly_activity_from_current_balances(app, 
         "allocations_received_during_month": {"rent": "0.00", "utilities": "0.00", "other": "0.00", "total": "0.00"},
         "outstanding_current_issued_invoices": {"rent": "0.07", "utilities": "0.00", "other": "0.00", "total": "0.07"},
         "utility_breakdown_billed_during_month": {"water": "0.00", "garbage": "0.00"},
+        "expenses_during_month": "0.00",
+        "net_operating_income_during_month": "0.00",
     }, {
         "property_id": property_id,
         "property_name": property_obj.name,
@@ -224,6 +226,8 @@ def test_financial_report_separates_monthly_activity_from_current_balances(app, 
         "allocations_received_during_month": {"rent": "600.00", "utilities": "0.00", "other": "0.00", "total": "600.00"},
         "outstanding_current_issued_invoices": {"rent": "900.00", "utilities": "200.00", "other": "0.03", "total": "1100.03"},
         "utility_breakdown_billed_during_month": {"water": "200.00", "garbage": "100.00"},
+        "expenses_during_month": "0.00",
+        "net_operating_income_during_month": "600.00",
     }]
     assert data["collection_rates_percent"]["rent"]["current_paid_on_invoices_issued_in_month"]["rate"] == "40.00"
     assert data["collection_rates_percent"]["other"]["allocations_received_during_month"]["rate"] == "0.00"

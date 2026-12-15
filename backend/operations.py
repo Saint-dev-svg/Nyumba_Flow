@@ -131,14 +131,18 @@ def create_expense():
     amount, err = _money(data.get("amount"))
     if err:
         return jsonify({"error": err}), 400
-    if not isinstance(data.get("category"), str) or not data["category"].strip():
-        return jsonify({"error": "category is required."}), 400
+    EXPENSE_CATEGORIES = {
+        "repairs", "maintenance", "utilities", "insurance", "rates_and_taxes",
+        "cleaning", "security", "management", "legal", "other",
+    }
+    if not isinstance(data.get("category"), str) or data["category"].strip().lower() not in EXPENSE_CATEGORIES:
+        return jsonify({"error": "category must be one of: " + ", ".join(sorted(EXPENSE_CATEGORIES)) + "."}), 400
     try:
         from datetime import date as _d
         incurred = _d.fromisoformat(data.get("incurred_on") or "")
     except ValueError:
         return jsonify({"error": "incurred_on must be YYYY-MM-DD."}), 400
-    exp = Expense(property_id=prop.id, category=data["category"].strip(),
+    exp = Expense(property_id=prop.id, category=data["category"].strip().lower(),
                   description=data.get("description"), amount=amount, incurred_on=incurred)
     db.session.add(exp)
     db.session.commit()

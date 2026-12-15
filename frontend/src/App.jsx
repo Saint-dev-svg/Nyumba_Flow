@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AuthProvider } from './auth/AuthContext.jsx'
 import { useAuth } from './auth/useAuth.js'
-import { apiRequest } from './api/client.js'
+import { apiRequest, getAccessToken } from './api/client.js'
 import BillingSettingsPage from './BillingSettingsPage.jsx'
 import OperationsPage from './OperationsPage.jsx'
 import SubscriptionPage from './SubscriptionPage.jsx'
@@ -2333,7 +2333,24 @@ function FinancialOverviewPage() {
   const [month, setMonth] = useState(currentBillingMonth)
   const [propertyId, setPropertyId] = useState('')
   const [reportState, setReportState] = useState({ loading: true, properties: [], report: null, error: '' })
+  const [occupancy, setOccupancy] = useState(null)
   const [retryCount, setRetryCount] = useState(0)
+
+  useEffect(() => {
+    let isCurrent = true
+    async function loadOccupancy() {
+      try {
+        const params = new URLSearchParams({ month })
+        if (propertyId) params.set('property_id', propertyId)
+        const result = await apiRequest(`/api/reports/occupancy?${params.toString()}`, { authenticated: true })
+        if (isCurrent) setOccupancy(result)
+      } catch {
+        if (isCurrent) setOccupancy(null)
+      }
+    }
+    loadOccupancy()
+    return () => { isCurrent = false }
+  }, [month, propertyId, retryCount])
 
   useEffect(() => {
     let isCurrent = true
@@ -2391,6 +2408,31 @@ function FinancialOverviewPage() {
           </select>
         </div>
         {report && <p className="report-timezone">Reporting calendar: {report.timezone}</p>}
+        <button
+          className="secondary-button compact-button"
+          type="button"
+          disabled={!month}
+          onClick={async () => {
+            try {
+              const params = new URLSearchParams({ month })
+              if (propertyId) params.set('property_id', propertyId)
+              const res = await fetch(`/api/reports/financial.csv?${params.toString()}`, {
+                headers: { Authorization: `Bearer ${getAccessToken()}` },
+              })
+              if (!res.ok) throw new Error(`Export failed (${res.status})`)
+              const url = URL.createObjectURL(await res.blob())
+              const a = document.createElement('a')
+              a.href = url
+              a.download = 'financial-summary.csv'
+              a.click()
+              URL.revokeObjectURL(url)
+            } catch (error) {
+              window.alert(error.message || 'Export failed.')
+            }
+          }}
+        >
+          Download financial CSV
+        </button>
       </div>
 
       {reportState.loading ? (
@@ -2450,6 +2492,25 @@ function FinancialOverviewPage() {
                 ['Total outstanding', outstanding.total],
               ].map(([label, amount]) => <article className="report-metric" key={label}><span>{label}</span><strong>{formatKes(amount)}</strong></article>)}
             </div>
+          </section>
+
+          <section className="report-section" aria-labelledby="expenses-heading">
+            <div className="report-section-heading"><div><h3 id="expenses-heading">Expenses & net operating income</h3><p>Cash basis for {month}: allocations received minus expenses incurred. Unpaid invoices are not income.</p></div></div>
+            <div className="report-metric-grid">
+              <article className="report-metric"><span>Expenses incurred</span><strong>{formatKes(report.expenses_during_month?.total ?? 0)}</strong></article>
+              <article className="report-metric report-metric-emphasis"><span>Net operating income</span><strong>{formatKes(report.net_operating_income_during_month ?? 0)}</strong></article>
+              {occupancy && (
+                <article className="report-metric"><span>Occupancy</span><strong>{occupancy.occupied_units}/{occupancy.total_units} units ({occupancy.occupancy_rate_percent ?? '—'}%)</strong></article>
+              )}
+            </div>
+            {report.expenses_during_month?.by_category && Object.keys(report.expenses_during_month.by_category).length > 0 && (
+              <div className="report-utility-breakdown">
+                <strong>Expenses by category</strong>
+                {Object.entries(report.expenses_during_month.by_category).map(([category, amount]) => (
+                  <span key={category}>{category} {formatKes(amount)}</span>
+                ))}
+              </div>
+            )}
           </section>
 
           <section className="report-section" aria-labelledby="collection-rate-heading">
@@ -2634,6 +2695,30 @@ function ArrearsPage() {
             Calculated as of {displayDate(report.as_of_date)} · {report.timezone}
           </p>
         )}
+        <button
+          className="secondary-button compact-button"
+          type="button"
+          onClick={async () => {
+            try {
+              const params = new URLSearchParams()
+              if (propertyId) params.set('property_id', propertyId)
+              const res = await fetch(`/api/reports/arrears.csv?${params.toString()}`, {
+                headers: { Authorization: `Bearer ${getAccessToken()}` },
+              })
+              if (!res.ok) throw new Error(`Export failed (${res.status})`)
+              const url = URL.createObjectURL(await res.blob())
+              const a = document.createElement('a')
+              a.href = url
+              a.download = 'arrears.csv'
+              a.click()
+              URL.revokeObjectURL(url)
+            } catch (error) {
+              window.alert(error.message || 'Export failed.')
+            }
+          }}
+        >
+          Download arrears CSV
+        </button>
       </div>
 
       {reportState.loading ? (

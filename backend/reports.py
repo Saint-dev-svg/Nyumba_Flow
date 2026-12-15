@@ -6,12 +6,13 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 
 from authorization import get_current_landlord_id
 from extensions import db
 from models import (
     Charge,
+    Expense,
     Invoice,
     Lease,
     Payment,
@@ -379,6 +380,29 @@ def financial_report():
         if category in {"water", "garbage"}:
             property_totals[prop_id]["utilities"][category] = Decimal(amount or 0)
 
+    # Expenses incurred during the month (M4): cash-basis NOI inputs.
+    expense_query = (
+        db.session.query(
+            Property.id, Expense.category, func.coalesce(func.sum(Expense.amount), 0),
+        )
+        .join(Property, Expense.property_id == Property.id)
+        .filter(
+            Property.owner_id == landlord_id,
+            Expense.incurred_on >= month_start.date(),
+            Expense.incurred_on < month_end.date(),
+        )
+    )
+    if property_id is not None:
+        expense_query = expense_query.filter(Property.id == property_id)
+    expenses_by_property = {}
+    expenses_by_category = {}
+    expenses_total = ZERO
+    for prop_id, category, amount in expense_query.group_by(Property.id, Expense.category).all():
+        amount = Decimal(amount or 0)
+        expenses_by_property[prop_id] = expenses_by_property.get(prop_id, ZERO) + amount
+        expenses_by_category[category] = expenses_by_category.get(category, ZERO) + amount
+        expenses_total += amount
+
     property_breakdown = [
         {
             "property_id": prop_id,
@@ -390,6 +414,10 @@ def financial_report():
                 "water": _money(data["utilities"]["water"]),
                 "garbage": _money(data["utilities"]["garbage"]),
             },
+            "expenses_during_month": _money(expenses_by_property.get(prop_id, ZERO)),
+            "net_operating_income_during_month": _money(
+                sum(data["allocations"].values(), ZERO) - expenses_by_property.get(prop_id, ZERO)
+            ),
         }
         for prop_id, data in property_totals.items()
     ]
@@ -439,6 +467,8 @@ def financial_report():
             "allocations_received_during_month": "Valid allocations created during the selected Africa/Nairobi calendar month, including allocations applied to older invoices.",
             "current_paid_on_invoices_issued_during_month": "Current valid allocations on invoices issued during the selected month, regardless of when those allocations were created.",
             "outstanding_current_issued_invoices": "Current charge balances on all issued invoices as of outstanding_as_of, including invoices issued before the selected month.",
+            "expenses_during_month": "Property expenses with incurred_on inside the selected month. Excluded from billed/collected income figures.",
+            "net_operating_income_during_month": "Cash-basis operating result for the month: allocations_received_during_month total minus expenses_during_month total. It is NOT billed revenue minus expenses; unpaid issued invoices are not income.",
             "collection_rates_percent": {
                 "current_paid_on_invoices_issued_in_month": "For each purpose, current valid allocations to issued invoices issued during the selected month divided by that purpose's billed_during_month amount.",
                 "allocations_received_during_month": "For each purpose, valid allocations created during the selected month (including allocations against older invoices) divided by that purpose's billed_during_month amount.",
@@ -455,6 +485,13 @@ def financial_report():
             "garbage": _money(breakdowns["garbage"]),
         },
         "collection_rates_percent": rates,
+        "expenses_during_month": {
+            "total": _money(expenses_total),
+            "by_category": {category: _money(amount) for category, amount in sorted(expenses_by_category.items())},
+        },
+        "net_operating_income_during_month": _money(
+            sum(allocations_received[p] for p in PURPOSES) - expenses_total
+        ),
         "property_breakdown": property_breakdown,
     }), 200
 
@@ -618,3 +655,160 @@ def arrears_report():
         "tenants": tenant_rows,
         "invoices": invoices,
     }), 200
+
+
+@reports_bp.get("/occupancy")
+@jwt_required()
+def occupancy_report():
+    """Unit occupancy for a Nairobi calendar month (M4).
+
+    Denominator: currently-active units of owned properties (Unit has
+    no creation timestamp, so this is a current-stock denominator).
+    Occupied: distinct units with a lease overlapping the month
+    (date overlap, regardless of the lease's current is_active flag).
+    """
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    period = _parse_month(request.args.get("month"))
+    if period is None:
+        return jsonify({"error": "month must be a valid month in YYYY-MM format."}), 400
+    month_start_dt, month_end_dt = period
+    month_start = month_start_dt.date()
+    month_end_exclusive = month_end_dt.date()
+
+    raw_property_id = request.args.get("property_id")
+    property_id = None
+    if raw_property_id is not None:
+        try:
+            property_id = int(raw_property_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "property_id must be a positive integer."}), 400
+        if property_id <= 0:
+            return jsonify({"error": "property_id must be a positive integer."}), 400
+        if Property.query.filter_by(id=property_id, owner_id=landlord_id).first() is None:
+            return jsonify({"error": "Property not found."}), 404
+
+    units_query = (
+        Unit.query.join(Property, Unit.property_id == Property.id)
+        .filter(Property.owner_id == landlord_id, Unit.is_active.is_(True))
+    )
+    if property_id is not None:
+        units_query = units_query.filter(Property.id == property_id)
+    units = units_query.all()
+
+    occupied_ids = set()
+    lease_query = (
+        Lease.query.join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .filter(
+            Property.owner_id == landlord_id,
+            Lease.start_date < month_end_exclusive,
+            or_(Lease.end_date.is_(None), Lease.end_date >= month_start),
+        )
+    )
+    if property_id is not None:
+        lease_query = lease_query.filter(Property.id == property_id)
+    for (unit_id,) in lease_query.with_entities(Unit.id).distinct().all():
+        occupied_ids.add(unit_id)
+
+    def _row(name, prop_units):
+        total = len(prop_units)
+        occupied = sum(1 for u in prop_units if u.id in occupied_ids)
+        return {
+            "property_name": name,
+            "total_units": total,
+            "occupied_units": occupied,
+            "vacant_units": total - occupied,
+            "occupancy_rate_percent": (
+                str((Decimal(occupied) / Decimal(total) * 100).quantize(Decimal("0.01"))) if total else None
+            ),
+        }
+
+    by_property = {}
+    for unit in units:
+        by_property.setdefault(unit.property_id, []).append(unit)
+    breakdown = []
+    for prop in Property.query.filter_by(owner_id=landlord_id).order_by(Property.name, Property.id).all():
+        if property_id is not None and prop.id != property_id:
+            continue
+        breakdown.append({"property_id": prop.id, **_row(prop.name, by_property.get(prop.id, []))})
+
+    total_row = _row(None, units)
+    return jsonify({
+        "month": request.args["month"],
+        "timezone": "Africa/Nairobi",
+        "total_units": total_row["total_units"],
+        "occupied_units": total_row["occupied_units"],
+        "vacant_units": total_row["vacant_units"],
+        "occupancy_rate_percent": total_row["occupancy_rate_percent"],
+        "property_breakdown": breakdown,
+    }), 200
+
+
+def _csv_response(filename, headers, rows):
+    import csv
+    import io
+    from flask import Response
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(headers)
+    writer.writerows(rows)
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename={filename}"})
+
+
+@reports_bp.get("/financial.csv")
+@jwt_required()
+def financial_csv():
+    """CSV of the financial report (same scoping/period as /financial)."""
+    response = financial_report()
+    if isinstance(response, tuple):
+        body, status = response
+        if status != 200:
+            return body, status
+        data = body.get_json()
+    else:
+        data = response.get_json()
+    rows = []
+    for section in ("billed_during_month", "allocations_received_during_month",
+                    "current_paid_on_invoices_issued_during_month",
+                    "outstanding_current_issued_invoices"):
+        for purpose in PURPOSES:
+            rows.append([section, purpose, data[section][purpose]])
+        rows.append([section, "total", data[section]["total"]])
+    rows.append(["expenses_during_month", "total", data["expenses_during_month"]["total"]])
+    for category, amount in data["expenses_during_month"]["by_category"].items():
+        rows.append(["expenses_during_month", category, amount])
+    rows.append(["net_operating_income_during_month", "total", data["net_operating_income_during_month"]])
+    for prop in data["property_breakdown"]:
+        rows.append(["property_expenses_during_month", prop["property_name"], prop["expenses_during_month"]])
+        rows.append(["property_net_operating_income_during_month", prop["property_name"],
+                     prop["net_operating_income_during_month"]])
+    return _csv_response("financial-summary.csv", ["section", "item", "amount_kes"], rows)
+
+
+@reports_bp.get("/arrears.csv")
+@jwt_required()
+def arrears_csv():
+    """CSV of the arrears report (same scoping/filters as /arrears)."""
+    response = arrears_report()
+    if isinstance(response, tuple):
+        body, status = response
+        if status != 200:
+            return body, status
+        data = body.get_json()
+    else:
+        data = response.get_json()
+    rows = [[
+        inv.get("invoice_id"), inv.get("tenant_name"), inv.get("property_name"),
+        inv.get("unit_number"), inv.get("purpose"), inv.get("due_date"),
+        inv.get("total_amount"), inv.get("paid_amount"), inv.get("outstanding_balance"),
+        inv.get("days_overdue"),
+    ] for inv in data.get("invoices", [])]
+    return _csv_response(
+        "arrears.csv",
+        ["invoice_id", "tenant", "property", "unit", "purpose", "due_date",
+         "total_amount", "paid_amount", "outstanding_balance", "days_overdue"],
+        rows,
+    )
