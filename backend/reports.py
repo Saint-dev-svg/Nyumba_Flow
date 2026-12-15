@@ -1,6 +1,6 @@
 """Landlord-scoped financial reporting endpoints."""
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -115,6 +115,10 @@ def financial_report():
     if period is None:
         return jsonify({"error": "month must be a valid month in YYYY-MM format."}), 400
     month_start, month_end = period
+    # Local (Nairobi) calendar bounds for DATE-field comparisons
+    # (incurred_on/paid_on/periods are dates, not instants).
+    month_start_local = month_start.astimezone(BUSINESS_TIMEZONE).date()
+    month_end_local = month_end.astimezone(BUSINESS_TIMEZONE).date()
 
     raw_property_id = request.args.get("property_id")
     property_id = None
@@ -388,8 +392,8 @@ def financial_report():
         .join(Property, Expense.property_id == Property.id)
         .filter(
             Property.owner_id == landlord_id,
-            Expense.incurred_on >= month_start.date(),
-            Expense.incurred_on < month_end.date(),
+            Expense.incurred_on >= month_start_local,
+            Expense.incurred_on < month_end_local,
         )
     )
     if property_id is not None:
@@ -402,6 +406,128 @@ def financial_report():
         expenses_by_property[prop_id] = expenses_by_property.get(prop_id, ZERO) + amount
         expenses_by_category[category] = expenses_by_category.get(category, ZERO) + amount
         expenses_total += amount
+
+    # --- Dual-basis aggregates (M4.1) ---
+    # Cash income: valid allocations attributed by Payment.received_at.
+    cash_income_by_property = {}
+    cash_income_query = (
+        db.session.query(
+            Property.id, func.coalesce(func.sum(PaymentAllocation.amount), 0),
+        )
+        .select_from(PaymentAllocation)
+        .join(Payment, PaymentAllocation.payment_id == Payment.id)
+        .join(Charge, PaymentAllocation.charge_id == Charge.id)
+        .join(Invoice, Charge.invoice_id == Invoice.id)
+        .join(Lease, Invoice.lease_id == Lease.id)
+        .join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .join(Tenant, Lease.tenant_id == Tenant.id)
+        .filter(
+            Payment.tenant_id == Lease.tenant_id,
+            Property.owner_id == landlord_id,
+            Tenant.owner_id == landlord_id,
+            Invoice.status == "issued",
+            Payment.received_at >= month_start,
+            Payment.received_at < month_end,
+        )
+    )
+    if property_id is not None:
+        cash_income_query = cash_income_query.filter(Property.id == property_id)
+    cash_income_total = ZERO
+    for prop_id, amount in cash_income_query.group_by(Property.id).all():
+        cash_income_by_property[prop_id] = Decimal(amount or 0)
+        cash_income_total += cash_income_by_property[prop_id]
+
+    # Cash expenses: paid_on inside the month (NULL = not recorded, excluded).
+    cash_expense_query = (
+        db.session.query(
+            Property.id, func.coalesce(func.sum(Expense.amount), 0),
+        )
+        .join(Property, Expense.property_id == Property.id)
+        .filter(
+            Property.owner_id == landlord_id,
+            Expense.paid_on >= month_start_local,
+            Expense.paid_on < month_end_local,
+        )
+    )
+    if property_id is not None:
+        cash_expense_query = cash_expense_query.filter(Property.id == property_id)
+    cash_expenses_by_property = {}
+    cash_expenses_total = ZERO
+    for prop_id, amount in cash_expense_query.group_by(Property.id).all():
+        cash_expenses_by_property[prop_id] = Decimal(amount or 0)
+        cash_expenses_total += cash_expenses_by_property[prop_id]
+
+    # Expenses without a recorded payment date (stock; NOT confirmed unpaid).
+    no_date_query = (
+        db.session.query(
+            Property.id, func.coalesce(func.sum(Expense.amount), 0),
+        )
+        .join(Property, Expense.property_id == Property.id)
+        .filter(Property.owner_id == landlord_id, Expense.paid_on.is_(None))
+    )
+    if property_id is not None:
+        no_date_query = no_date_query.filter(Property.id == property_id)
+    without_date_by_property = {}
+    without_date_total = ZERO
+    for prop_id, amount in no_date_query.group_by(Property.id).all():
+        without_date_by_property[prop_id] = Decimal(amount or 0)
+        without_date_total += without_date_by_property[prop_id]
+
+    # Accrual income: issued charges prorated daily over their service
+    # period overlapping the reporting month (never issued_at/due_date).
+    accrual_income_by_property = {}
+    accrual_income_total = ZERO
+    accrual_query = (
+        db.session.query(Property.id, Invoice.period_start, Invoice.period_end, Charge.amount)
+        .select_from(Charge)
+        .join(Invoice, Charge.invoice_id == Invoice.id)
+        .join(Lease, Invoice.lease_id == Lease.id)
+        .join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .join(Tenant, Lease.tenant_id == Tenant.id)
+        .filter(
+            Property.owner_id == landlord_id,
+            Tenant.owner_id == landlord_id,
+            Invoice.status == "issued",
+            Invoice.period_start < month_end_local,
+            Invoice.period_end >= month_start_local,
+        )
+    )
+    if property_id is not None:
+        accrual_query = accrual_query.filter(Property.id == property_id)
+    for prop_id, p_start, p_end, amount in accrual_query.all():
+        period_days = (p_end - p_start).days + 1
+        if period_days <= 0:
+            continue
+        overlap_start = max(p_start, month_start_local)
+        overlap_end = min(p_end, month_end_local - timedelta(days=1))
+        overlap_days = (overlap_end - overlap_start).days + 1
+        if overlap_days <= 0:
+            continue
+        earned = Decimal(amount or 0) * Decimal(overlap_days) / Decimal(period_days)
+        accrual_income_by_property[prop_id] = accrual_income_by_property.get(prop_id, ZERO) + earned
+        accrual_income_total += earned
+
+    # Unallocated cash stock: payments received minus allocations (all-time).
+    unallocated_cash = ZERO
+    allocated_by_payment = (
+        db.session.query(
+            Payment.id, Payment.amount,
+            func.coalesce(func.sum(PaymentAllocation.amount), 0),
+        )
+        .join(Tenant, Payment.tenant_id == Tenant.id)
+        .outerjoin(PaymentAllocation, PaymentAllocation.payment_id == Payment.id)
+        .filter(Tenant.owner_id == landlord_id)
+        .group_by(Payment.id, Payment.amount)
+    )
+    if property_id is not None:
+        unallocated_cash = None  # payments are tenant-scoped, not property-scoped
+    else:
+        for _pid, p_amount, allocated in allocated_by_payment.all():
+            remainder = Decimal(p_amount or 0) - Decimal(allocated or 0)
+            if remainder > 0:
+                unallocated_cash += remainder
 
     property_breakdown = [
         {
@@ -418,6 +544,20 @@ def financial_report():
             "net_operating_income_during_month": _money(
                 sum(data["allocations"].values(), ZERO) - expenses_by_property.get(prop_id, ZERO)
             ),
+            "operating_result_during_month": _money(
+                sum(data["allocations"].values(), ZERO) - expenses_by_property.get(prop_id, ZERO)
+            ),
+            "cash_income_during_month": _money(cash_income_by_property.get(prop_id, ZERO)),
+            "cash_expenses_during_month": _money(cash_expenses_by_property.get(prop_id, ZERO)),
+            "cash_noi_during_month": _money(
+                cash_income_by_property.get(prop_id, ZERO) - cash_expenses_by_property.get(prop_id, ZERO)
+            ),
+            "accrual_income_during_month": _money(accrual_income_by_property.get(prop_id, ZERO)),
+            "accrual_expenses_during_month": _money(expenses_by_property.get(prop_id, ZERO)),
+            "accrual_noi_during_month": _money(
+                accrual_income_by_property.get(prop_id, ZERO) - expenses_by_property.get(prop_id, ZERO)
+            ),
+            "expenses_without_recorded_payment_date": _money(without_date_by_property.get(prop_id, ZERO)),
         }
         for prop_id, data in property_totals.items()
     ]
@@ -468,7 +608,15 @@ def financial_report():
             "current_paid_on_invoices_issued_during_month": "Current valid allocations on invoices issued during the selected month, regardless of when those allocations were created.",
             "outstanding_current_issued_invoices": "Current charge balances on all issued invoices as of outstanding_as_of, including invoices issued before the selected month.",
             "expenses_during_month": "Property expenses with incurred_on inside the selected month. Excluded from billed/collected income figures.",
-            "net_operating_income_during_month": "Cash-basis operating result for the month: allocations_received_during_month total minus expenses_during_month total. It is NOT billed revenue minus expenses; unpaid issued invoices are not income.",
+            "cash_income_during_month": "Valid allocations attributed by Payment.received_at inside the month (cash received), regardless of when allocated. Unallocated payment amounts are excluded (see unallocated_cash). Refunds/reversals are not yet represented in the data model, so cash NOI is not a complete net-cash-flow measure.",
+            "cash_expenses_during_month": "Expenses with paid_on inside the month. Expenses without a recorded payment date are excluded here and reported separately.",
+            "cash_noi_during_month": "cash_income_during_month minus cash_expenses_during_month.",
+            "accrual_income_during_month": "Income earned in the month: issued invoice charges prorated daily over their service periods (period_start..period_end) overlapping the month. Draft and void invoices excluded; issue/due dates do not determine recognition.",
+            "accrual_expenses_during_month": "Expenses with incurred_on inside the month (same total as expenses_during_month).",
+            "accrual_noi_during_month": "accrual_income_during_month minus accrual_expenses_during_month.",
+            "expenses_without_recorded_payment_date": "Stock total of expenses with paid_on NULL. Means payment date not recorded \u2014 NOT confirmed unpaid (historical rows were not backfilled).",
+            "unallocated_cash": "Stock: all payments received minus allocated amounts (landlord scope; null when a single property is selected, as payments are tenant-scoped). Refunds/reversals are not yet represented.",
+            "net_operating_income_during_month": "Operating result (collected allocations \u2212 expenses incurred) for the month: allocations_received_during_month total minus expenses_during_month total (expenses recognised when incurred, not when paid). This is a hybrid interim measure \u2014 neither pure cash-basis (expenses are not on a paid basis) nor accrual (income is collected allocations, not earned income). Unpaid issued invoices are not income. Prefer operating_result_during_month (identical value, accurate name); net_operating_income_during_month is retained for compatibility.",
             "collection_rates_percent": {
                 "current_paid_on_invoices_issued_in_month": "For each purpose, current valid allocations to issued invoices issued during the selected month divided by that purpose's billed_during_month amount.",
                 "allocations_received_during_month": "For each purpose, valid allocations created during the selected month (including allocations against older invoices) divided by that purpose's billed_during_month amount.",
@@ -492,6 +640,17 @@ def financial_report():
         "net_operating_income_during_month": _money(
             sum(allocations_received[p] for p in PURPOSES) - expenses_total
         ),
+        "operating_result_during_month": _money(
+            sum(allocations_received[p] for p in PURPOSES) - expenses_total
+        ),
+        "cash_income_during_month": _money(cash_income_total),
+        "cash_expenses_during_month": _money(cash_expenses_total),
+        "cash_noi_during_month": _money(cash_income_total - cash_expenses_total),
+        "accrual_income_during_month": _money(accrual_income_total),
+        "accrual_expenses_during_month": _money(expenses_total),
+        "accrual_noi_during_month": _money(accrual_income_total - expenses_total),
+        "expenses_without_recorded_payment_date": {"total": _money(without_date_total)},
+        "unallocated_cash": (_money(unallocated_cash) if unallocated_cash is not None else None),
         "property_breakdown": property_breakdown,
     }), 200
 
@@ -781,10 +940,19 @@ def financial_csv():
     for category, amount in data["expenses_during_month"]["by_category"].items():
         rows.append(["expenses_during_month", category, amount])
     rows.append(["net_operating_income_during_month", "total", data["net_operating_income_during_month"]])
+    rows.append(["operating_result_during_month", "total", data["operating_result_during_month"]])
+    for section in ("cash_income_during_month", "cash_expenses_during_month", "cash_noi_during_month",
+                    "accrual_income_during_month", "accrual_expenses_during_month", "accrual_noi_during_month"):
+        rows.append([section, "total", data[section]])
+    rows.append(["expenses_without_recorded_payment_date", "total",
+                 data["expenses_without_recorded_payment_date"]["total"]])
+    rows.append(["unallocated_cash", "total", data["unallocated_cash"]])
     for prop in data["property_breakdown"]:
         rows.append(["property_expenses_during_month", prop["property_name"], prop["expenses_during_month"]])
         rows.append(["property_net_operating_income_during_month", prop["property_name"],
                      prop["net_operating_income_during_month"]])
+        rows.append(["property_cash_noi_during_month", prop["property_name"], prop["cash_noi_during_month"]])
+        rows.append(["property_accrual_noi_during_month", prop["property_name"], prop["accrual_noi_during_month"]])
     return _csv_response("financial-summary.csv", ["section", "item", "amount_kes"], rows)
 
 

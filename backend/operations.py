@@ -1,7 +1,8 @@
 """Phase 2.7 operations: deposits, expenses, maintenance, vacancies, exports."""
 import csv
 import io
-from datetime import datetime, timezone
+from datetime import date as _date_cls, datetime, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 
 from flask import Blueprint, jsonify, request, Response
@@ -115,7 +116,22 @@ def resolve_deposit(deposit_id):
 def _expense_dict(e):
     return {"id": e.id, "property_id": e.property_id, "category": e.category,
             "description": e.description, "amount": str(e.amount),
-            "incurred_on": e.incurred_on.isoformat()}
+            "incurred_on": e.incurred_on.isoformat(),
+            "paid_on": e.paid_on.isoformat() if e.paid_on else None}
+
+
+_BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
+
+
+def _parse_business_date(value, field):
+    """Parse YYYY-MM-DD; reject future dates (Africa/Nairobi today)."""
+    try:
+        parsed = _date_cls.fromisoformat(value or "")
+    except (ValueError, TypeError):
+        return None, f"{field} must be YYYY-MM-DD."
+    if parsed > datetime.now(_BUSINESS_TIMEZONE).date():
+        return None, f"{field} cannot be in the future."
+    return parsed, None
 
 
 @operations_bp.post("/api/operations/expenses")
@@ -137,13 +153,17 @@ def create_expense():
     }
     if not isinstance(data.get("category"), str) or data["category"].strip().lower() not in EXPENSE_CATEGORIES:
         return jsonify({"error": "category must be one of: " + ", ".join(sorted(EXPENSE_CATEGORIES)) + "."}), 400
-    try:
-        from datetime import date as _d
-        incurred = _d.fromisoformat(data.get("incurred_on") or "")
-    except ValueError:
-        return jsonify({"error": "incurred_on must be YYYY-MM-DD."}), 400
+    incurred, err = _parse_business_date(data.get("incurred_on"), "incurred_on")
+    if err:
+        return jsonify({"error": err}), 400
+    paid_on = None
+    if data.get("paid_on") is not None:
+        paid_on, err = _parse_business_date(data.get("paid_on"), "paid_on")
+        if err:
+            return jsonify({"error": err}), 400
     exp = Expense(property_id=prop.id, category=data["category"].strip().lower(),
-                  description=data.get("description"), amount=amount, incurred_on=incurred)
+                  description=data.get("description"), amount=amount,
+                  incurred_on=incurred, paid_on=paid_on)
     db.session.add(exp)
     db.session.commit()
     return jsonify({"expense": _expense_dict(exp)}), 201
@@ -338,3 +358,50 @@ def export_payments():
              p.receipt.receipt_number if p.receipt else ""] for p in rows]
     return _csv_response("payments.csv",
                          ["payment_id", "tenant", "amount", "currency", "method", "reference", "received_at", "receipt_number"], data)
+
+
+@operations_bp.patch("/api/operations/expenses/<int:expense_id>")
+@jwt_required()
+def update_expense(expense_id):
+    """Edit an expense, incl. recording/clearing paid_on (M4.1)."""
+    landlord_id = _scope()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    exp = (
+        Expense.query.join(Property, Expense.property_id == Property.id)
+        .filter(Expense.id == expense_id, Property.owner_id == landlord_id).first()
+    )
+    if exp is None:
+        return jsonify({"error": "Expense not found."}), 404
+    data = request.get_json(silent=True) or {}
+    allowed = {"category", "description", "amount", "incurred_on", "paid_on"}
+    if not data or set(data) - allowed:
+        return jsonify({"error": "Provide category, description, amount, incurred_on and/or paid_on only."}), 400
+    categories = {"repairs", "maintenance", "utilities", "insurance", "rates_and_taxes",
+                  "cleaning", "security", "management", "legal", "other"}
+    if "category" in data:
+        if not isinstance(data["category"], str) or data["category"].strip().lower() not in categories:
+            return jsonify({"error": "category must be one of: " + ", ".join(sorted(categories)) + "."}), 400
+        exp.category = data["category"].strip().lower()
+    if "description" in data:
+        exp.description = data["description"]
+    if "amount" in data:
+        amount, err = _money(data["amount"])
+        if err:
+            return jsonify({"error": err}), 400
+        exp.amount = amount
+    if "incurred_on" in data:
+        incurred, err = _parse_business_date(data["incurred_on"], "incurred_on")
+        if err:
+            return jsonify({"error": err}), 400
+        exp.incurred_on = incurred
+    if "paid_on" in data:
+        if data["paid_on"] is None:
+            exp.paid_on = None
+        else:
+            paid_on, err = _parse_business_date(data["paid_on"], "paid_on")
+            if err:
+                return jsonify({"error": err}), 400
+            exp.paid_on = paid_on
+    db.session.commit()
+    return jsonify({"expense": _expense_dict(exp)}), 200

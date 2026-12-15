@@ -55,12 +55,16 @@ def test_financial_report_expenses_and_cash_noi(app, report_records):
     assert data["expenses_during_month"]["total"] == "3000.00"
     assert data["expenses_during_month"]["by_category"] == {"repairs": "2500.00", "cleaning": "500.00"}
     assert data["net_operating_income_during_month"] == "3000.00"
+    # M4.1: accurate alias carries the identical (unchanged) value.
+    assert data["operating_result_during_month"] == "3000.00"
+    assert "Cash-basis" not in data["definitions"]["net_operating_income_during_month"]
     with app.app_context():
         Expense.query.filter_by(property_id=prop_id).delete()
         db.session.commit()
     prop_row = data["property_breakdown"][0]
     assert prop_row["expenses_during_month"] == "3000.00"
     assert prop_row["net_operating_income_during_month"] == "3000.00"
+    assert prop_row["operating_result_during_month"] == "3000.00"
 
 
 def test_occupancy_report(app, report_records):

@@ -2495,10 +2495,14 @@ function FinancialOverviewPage() {
           </section>
 
           <section className="report-section" aria-labelledby="expenses-heading">
-            <div className="report-section-heading"><div><h3 id="expenses-heading">Expenses & net operating income</h3><p>Cash basis for {month}: allocations received minus expenses incurred. Unpaid invoices are not income.</p></div></div>
+            <div className="report-section-heading"><div><h3 id="expenses-heading">Expenses & operating result</h3><p>Operating result for {month}: collected allocations − expenses incurred. Unpaid invoices are not income.</p></div></div>
             <div className="report-metric-grid">
               <article className="report-metric"><span>Expenses incurred</span><strong>{formatKes(report.expenses_during_month?.total ?? 0)}</strong></article>
-              <article className="report-metric report-metric-emphasis"><span>Net operating income</span><strong>{formatKes(report.net_operating_income_during_month ?? 0)}</strong></article>
+              <article className="report-metric report-metric-emphasis"><span>Operating result (collected − incurred)</span><strong>{formatKes(report.operating_result_during_month ?? report.net_operating_income_during_month ?? 0)}</strong></article>
+              <article className="report-metric"><span>Cash NOI (received − paid)</span><strong>{formatKes(report.cash_noi_during_month ?? 0)}</strong><small>Cash income {formatKes(report.cash_income_during_month ?? 0)} − cash expenses {formatKes(report.cash_expenses_during_month ?? 0)}</small></article>
+              <article className="report-metric"><span>Accrual NOI (earned − incurred)</span><strong>{formatKes(report.accrual_noi_during_month ?? 0)}</strong><small>Accrual income {formatKes(report.accrual_income_during_month ?? 0)} − accrual expenses {formatKes(report.accrual_expenses_during_month ?? 0)}</small></article>
+              <article className="report-metric"><span>Expenses without recorded payment date</span><strong>{formatKes(report.expenses_without_recorded_payment_date?.total ?? 0)}</strong><small>Not confirmed unpaid — payment date not recorded</small></article>
+              <article className="report-metric"><span>Unallocated cash</span><strong>{report.unallocated_cash === null || report.unallocated_cash === undefined ? '—' : formatKes(report.unallocated_cash)}</strong><small>Received but not yet allocated (all-time stock)</small></article>
               {occupancy && (
                 <article className="report-metric"><span>Occupancy</span><strong>{occupancy.occupied_units}/{occupancy.total_units} units ({occupancy.occupancy_rate_percent ?? '—'}%)</strong></article>
               )}
@@ -2905,6 +2909,7 @@ function PaymentForm({ onCancel, onCreated }) {
   const [amount, setAmount] = useState('')
   const [method, setMethod] = useState('')
   const [reference, setReference] = useState('')
+  const [receivedDate, setReceivedDate] = useState('')
   const [isSaving, setIsSaving] = useState(false)
   const [error, setError] = useState('')
   const savingRef = useRef(false)
@@ -2973,6 +2978,7 @@ function PaymentForm({ onCancel, onCreated }) {
           amount: centsToMoney(amountCents),
           method,
           reference: reference.trim() || null,
+          ...(receivedDate ? { received_at: receivedDate } : {}),
         },
       })
       if (!result?.payment) {
@@ -3055,6 +3061,17 @@ function PaymentForm({ onCancel, onCreated }) {
                 <option value="bank_transfer">Bank transfer</option>
                 <option value="other">Other</option>
               </select>
+            </div>
+            <div className="field-group">
+              <label htmlFor="payment-received-date">Date received (optional)</label>
+              <input
+                id="payment-received-date"
+                type="date"
+                value={receivedDate}
+                disabled={isSaving}
+                max={new Date().toISOString().slice(0, 10)}
+                onChange={(event) => { setReceivedDate(event.target.value); setError('') }}
+              />
             </div>
             <div className="field-group">
               <label htmlFor="payment-reference">Reference / transaction number (optional)</label>

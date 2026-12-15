@@ -931,6 +931,10 @@ class Expense(db.Model):
     description = db.Column(db.String(255), nullable=True)
     amount = db.Column(db.Numeric(12, 2), nullable=False)
     incurred_on = db.Column(db.Date, nullable=False)
+    # M4.1: date the expense was actually paid (fully paid only; partial
+    # payments are not modelled). NULL = payment date not recorded —
+    # NOT proof the expense is unpaid (historical rows stay NULL).
+    paid_on = db.Column(db.Date, nullable=True, index=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
     property = db.relationship("Property")

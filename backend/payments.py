@@ -231,6 +231,31 @@ def record_payment():
             "payment": _payment_to_dict(existing),
         }), 200
 
+    # Optional received_at (M4.1): ISO date/datetime the cash was
+    # actually received; defaults to recording time. Future rejected.
+    received_at = None
+    if data.get("received_at") is not None:
+        from datetime import datetime as _dt, timezone as _tz
+        from zoneinfo import ZoneInfo as _ZI
+        raw_received = data["received_at"]
+        if not isinstance(raw_received, str) or not raw_received.strip():
+            return jsonify({"error": "received_at must be an ISO date or datetime."}), 400
+        raw_received = raw_received.strip()
+        nairobi = _ZI("Africa/Nairobi")
+        try:
+            if "T" in raw_received:
+                parsed = _dt.fromisoformat(raw_received.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=nairobi)
+            else:
+                from datetime import date as _date_cls
+                parsed = _dt.combine(_date_cls.fromisoformat(raw_received), _dt.min.time(), tzinfo=nairobi)
+        except ValueError:
+            return jsonify({"error": "received_at must be an ISO date or datetime."}), 400
+        if parsed > _dt.now(nairobi):
+            return jsonify({"error": "received_at cannot be in the future."}), 400
+        received_at = parsed.astimezone(_tz.utc)
+
     payment = Payment(
         tenant_id=tenant.id,
         amount=amount,
@@ -238,6 +263,7 @@ def record_payment():
         method=method,
         reference=reference,
         idempotency_key=idempotency_key,
+        **({"received_at": received_at} if received_at is not None else {}),
     )
     receipt = Receipt(
         receipt_number=f"NF-{uuid4().hex.upper()}",
