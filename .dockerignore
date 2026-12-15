@@ -1,0 +1,12 @@
+.git
+.kilo
+__pycache__
+*.py[cod]
+.pytest_cache
+backend/__pycache__
+frontend/node_modules
+frontend/dist
+frontend/.vite
+.env
+.env.*
+!.env.example

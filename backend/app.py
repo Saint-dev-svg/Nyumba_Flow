@@ -73,6 +73,31 @@ def create_app(test_config=None):
     if not app.config.get("JWT_SECRET_KEY"):
         raise RuntimeError("JWT_SECRET_KEY must be set in the environment or app config.")
 
+    # M8 Stage 2 fail-fast: placeholder secrets + invalid Daraja/
+    # pricing config must not boot silently outside testing.
+    if not app.config.get("TESTING"):
+        for _key in ("JWT_SECRET_KEY",):
+            if str(app.config.get(_key) or "").strip() == "change-me":
+                raise RuntimeError(f"{_key} must be set to a real secret (placeholder 'change-me' refused).")
+        if (os.getenv("DB_PASSWORD") or "").strip() == "change-me":
+            raise RuntimeError("DB_PASSWORD must be set to a real secret (placeholder 'change-me' refused).")
+        if (os.getenv("DB_USER") or "") == "postgres" and not os.getenv("DB_PASSWORD"):
+            raise RuntimeError("DB_PASSWORD must be set.")
+        from mpesa_oauth import daraja_environment
+        _env = daraja_environment()  # raises on invalid MPESA_ENVIRONMENT
+        if _env == "production" and not (
+            app.config.get("DARAJA_CALLBACK_IP_ALLOWLIST") or app.config.get("DARAJA_CALLBACK_SHARED_SECRET")
+        ):
+            raise RuntimeError(
+                "Production Daraja requires DARAJA_CALLBACK_IP_ALLOWLIST and/or "
+                "DARAJA_CALLBACK_SHARED_SECRET to be configured."
+            )
+        from billing import _validate_price_config
+        try:
+            _validate_price_config()
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+
     # Fail closed: unverified Daraja callbacks must never be enabled
     # outside testing (test_config sets TESTING=True explicitly).
     if app.config.get("MPESA_ALLOW_UNVERIFIED_CALLBACKS") and not app.config.get("TESTING"):

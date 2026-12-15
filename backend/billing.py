@@ -28,6 +28,11 @@ from models import (
 billing_bp = Blueprint("billing", __name__, url_prefix="/api/billing")
 
 
+def _validate_price_config():
+    """Boot-time validation of SUBSCRIPTION_PRICE_PER_UNIT_KES (M8)."""
+    _price()
+
+
 def _price():
     """Configured per-unit price; invalid env fails loudly (no silent default)."""
     raw = os.getenv("SUBSCRIPTION_PRICE_PER_UNIT_KES", "50")
