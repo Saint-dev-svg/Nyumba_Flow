@@ -185,8 +185,9 @@ const navigationItems = [
   'Subscription',
 ]
 
-function PropertyOverview({ refreshKey }) {
+function PropertyOverview({ refreshKey, onNavigate }) {
   const [overview, setOverview] = useState({ loading: true, properties: [], error: '' })
+  const [kpis, setKpis] = useState(null)
   const [retryCount, setRetryCount] = useState(0)
 
   useEffect(() => {
@@ -216,6 +217,27 @@ function PropertyOverview({ refreshKey }) {
         }))
 
         if (isCurrent) setOverview({ loading: false, properties, error: '' })
+        // KPI strip (best-effort: failures leave cards hidden, property list unaffected)
+        try {
+          const month = currentBillingMonth()
+          const [arrears, financial, occupancy] = await Promise.all([
+            apiRequest('/api/reports/arrears', { authenticated: true }),
+            apiRequest(`/api/reports/financial?month=${month}`, { authenticated: true }),
+            apiRequest(`/api/reports/occupancy?month=${month}`, { authenticated: true }),
+          ])
+          if (isCurrent) {
+            setKpis({
+              overdueTotal: arrears?.summary?.total_overdue ?? '0.00',
+              overdueTenants: arrears?.summary?.overdue_tenant_count ?? 0,
+              collected: financial?.allocations_received_during_month?.total ?? '0.00',
+              occupancyRate: occupancy?.occupancy_rate_percent ?? null,
+              occupiedUnits: occupancy?.occupied_units ?? 0,
+              totalUnits: occupancy?.total_units ?? 0,
+            })
+          }
+        } catch {
+          if (isCurrent) setKpis(null)
+        }
       } catch (error) {
         if (isCurrent) {
           setOverview({
@@ -249,6 +271,32 @@ function PropertyOverview({ refreshKey }) {
         )}
       </div>
 
+      {kpis && !overview.loading && (
+        <div className="report-metric-grid" aria-label="Portfolio highlights">
+          <article className="report-metric report-metric-emphasis">
+            <span>Overdue</span><strong>{formatKes(kpis.overdueTotal)}</strong>
+            <small>{kpis.overdueTenants} tenant(s) overdue</small>
+          </article>
+          <article className="report-metric">
+            <span>Collected this month</span><strong>{formatKes(kpis.collected)}</strong>
+            <small>Allocations received</small>
+          </article>
+          <article className="report-metric">
+            <span>Occupancy</span><strong>{kpis.occupancyRate === null ? '—' : `${kpis.occupancyRate}%`}</strong>
+            <small>{kpis.occupiedUnits}/{kpis.totalUnits} units occupied</small>
+          </article>
+          {onNavigate && (
+            <article className="report-metric">
+              <span>Quick actions</span>
+              <div>
+                <button type="button" className="secondary-button compact-button" onClick={() => onNavigate('Payments')}>Record payment</button>{' '}
+                <button type="button" className="secondary-button compact-button" onClick={() => onNavigate('Monthly Billing')}>Monthly Billing</button>
+              </div>
+            </article>
+          )}
+        </div>
+      )}
+
       {overview.loading ? (
         <div className="overview-message" role="status" aria-live="polite">
           <span className="loading-dot" aria-hidden="true" />
@@ -274,6 +322,11 @@ function PropertyOverview({ refreshKey }) {
           </div>
           <h4 id="empty-heading">No properties yet</h4>
           <p>Your property list will appear here once properties have been added to your account.</p>
+          {onNavigate && (
+            <button type="button" className="primary-button compact-button" onClick={() => onNavigate('Properties')}>
+              Add your first property
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -287,7 +340,15 @@ function PropertyOverview({ refreshKey }) {
           )}
           <ul className="property-list">
             {overview.properties.map((property) => (
-              <li className="property-card" key={property.id}>
+              <li
+                className="property-card"
+                key={property.id}
+                onClick={onNavigate ? () => onNavigate('Properties') : undefined}
+                role={onNavigate ? 'button' : undefined}
+                tabIndex={onNavigate ? 0 : undefined}
+                aria-label={onNavigate ? `Open ${property.name} in Properties` : undefined}
+                onKeyDown={onNavigate ? (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onNavigate('Properties') } } : undefined}
+              >
                 <div className="property-card-main">
                   <span className="property-mark" aria-hidden="true">
                     <svg viewBox="0 0 24 24" fill="none">
@@ -4375,7 +4436,7 @@ function DashboardShell({ user }) {
                 <h2 id="welcome-heading">Welcome{user.full_name ? `, ${user.full_name.split(' ')[0]}` : ''}.</h2>
                 <p>Manage your properties and keep the important details of your rental business in view.</p>
               </section>
-              <PropertyOverview refreshKey={dataVersion} />
+              <PropertyOverview refreshKey={dataVersion} onNavigate={navigateTo} />
             </>
           ) : page === 'Financial Overview' ? (
             <FinancialOverviewPage />
