@@ -28,6 +28,11 @@ def make_tenant(app):
                         phone_number=f"2547{uuid.uuid4().int % 100000000:08d}", whatsapp_enabled=False)
         db.session.add(tenant)
         db.session.commit()
+        # Shared test DB accumulates queued/failed rows from prior runs;
+        # flush(limit=100) oldest-first would never reach this test's rows.
+        MessageLog.query.filter(MessageLog.status.in_(("queued", "failed"))).delete(
+            synchronize_session=False)
+        db.session.commit()
         return landlord.id, tenant.id
 
 
@@ -122,3 +127,79 @@ def test_daraja_e2e_script_uses_register_fn(app):
         assert result["success"] is True and seen["id"] == conf.id
         missing = daraja_e2e.run_e2e(999999999, register_fn=fake_register)
         assert missing["success"] is False
+
+
+def test_failed_keyed_message_retried_in_place(app, monkeypatch):
+    landlord_id, tenant_id = make_tenant(app)
+    key = f"retry:{tenant_id}:{uuid.uuid4().hex}"
+    with app.app_context():
+        tenant = db.session.get(Tenant, tenant_id)
+        log = send_tenant_message(landlord_id, tenant, "rent_due", {"amount": "10"}, idempotency_key=key)
+        db.session.commit()
+        log_id = log.id
+    monkeypatch.setattr(messaging_module, "_deliver", lambda c, r, t: ("failed", None, "down"))
+    with app.app_context():
+        messaging_module.flush_queued_messages()
+        assert db.session.get(MessageLog, log_id).status == "failed"
+    monkeypatch.setattr(messaging_module, "_deliver", lambda c, r, t: ("sent", "pid-retry", None))
+    with app.app_context():
+        counts = messaging_module.flush_queued_messages()
+        row = db.session.get(MessageLog, log_id)
+        assert counts["sent"] >= 1
+        assert row.status == "sent" and row.provider_message_id == "pid-retry"
+        assert MessageLog.query.filter_by(idempotency_key=key).count() == 1
+
+
+def test_keyless_failed_and_sent_not_reselected(app, monkeypatch):
+    landlord_id, tenant_id = make_tenant(app)
+    calls = []
+    monkeypatch.setattr(
+        messaging_module, "_deliver",
+        lambda c, r, t: calls.append((c, r)) or ("failed", None, "down"),
+    )
+    with app.app_context():
+        tenant = db.session.get(Tenant, tenant_id)
+        keyless = send_tenant_message(landlord_id, tenant, "rent_due", {"amount": "10"})
+        db.session.commit()
+        keyless_id = keyless.id
+    assert calls  # initial attempt happened
+    calls.clear()
+    monkeypatch.setattr(messaging_module, "_deliver", lambda c, r, t: calls.append((c, r)) or ("sent", "pid-x", None))
+    with app.app_context():
+        messaging_module.flush_queued_messages()
+        assert db.session.get(MessageLog, keyless_id).status == "failed"  # not retried
+    assert calls == []  # provider never called for keyless-failed or sent rows
+
+
+def test_commit_failure_isolated_per_row(app, monkeypatch):
+    landlord_id, tenant_id = make_tenant(app)
+    other_id, other_tenant_id = make_tenant(app)
+    with app.app_context():
+        t1 = db.session.get(Tenant, tenant_id)
+        t2 = db.session.get(Tenant, other_tenant_id)
+        log1 = send_tenant_message(landlord_id, t1, "rent_due", {"amount": "10"})
+        log2 = send_tenant_message(other_id, t2, "rent_due", {"amount": "20"})
+        db.session.commit()
+        id1, id2 = log1.id, log2.id
+    monkeypatch.setattr(messaging_module, "_deliver", lambda c, r, t: ("sent", "pid-ok", None))
+    from sqlalchemy.exc import OperationalError
+    original_commit = db.session.commit
+    state = {"fail_next": True}
+
+    def flaky_commit():
+        if state["fail_next"]:
+            state["fail_next"] = False
+            raise OperationalError("COMMIT", {}, Exception("simulated commit failure"))
+        return original_commit()
+
+    monkeypatch.setattr(db.session, "commit", flaky_commit)
+    try:
+        with app.app_context():
+            counts = messaging_module.flush_queued_messages()
+            row1 = db.session.get(MessageLog, id1)
+            row2 = db.session.get(MessageLog, id2)
+            assert row1.status == "failed" and "Outbox commit failed" in (row1.error or "")
+            assert row2.status == "sent"
+            assert counts["commit_failures"] == 1
+    finally:
+        monkeypatch.setattr(db.session, "commit", original_commit)

@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from authorization import get_current_landlord_id
 from extensions import db
 from models import Charge, Invoice, Lease, MessageLog, PaymentAllocation, Tenant, Unit, Property
-from sqlalchemy import func
+from sqlalchemy import func, or_
 
 messaging_bp = Blueprint("messaging", __name__, url_prefix="/api/messaging")
 
@@ -431,30 +431,59 @@ def flush_queued_messages(limit=100):
     marked failed with an explicit reason (content cannot be
     reconstructed safely). Returns counts dict.
     """
-    counts = {"attempted": 0, "sent": 0, "queued": 0, "failed": 0}
+    counts = {"attempted": 0, "sent": 0, "queued": 0, "failed": 0, "commit_failures": 0}
+    # Retryable set: queued rows awaiting (re)delivery, plus failed rows
+    # carrying an idempotency key (in-place retry of the same row).
+    # Keyless failed rows stay failed for manual intervention; sent
+    # rows are terminal and never selected again.
     rows = (
-        MessageLog.query.filter_by(status="queued")
+        MessageLog.query.filter(
+            or_(
+                MessageLog.status == "queued",
+                (MessageLog.status == "failed") & MessageLog.idempotency_key.isnot(None),
+            )
+        )
         .order_by(MessageLog.created_at.asc(), MessageLog.id.asc())
         .limit(limit).all()
     )
     for log in rows:
         counts["attempted"] += 1
-        if not log.body:
-            log.status = "failed"
-            log.error = "Queued message has no stored body; cannot redeliver."
-            counts["failed"] += 1
+        log_id = log.id
+        try:
+            if not log.body:
+                log.status = "failed"
+                log.error = "Queued message has no stored body; cannot redeliver."
+                counts["failed"] += 1
+                db.session.commit()
+                continue
+            status, provider_id, error = _deliver(log.channel, log.recipient, log.body)
+            log.status = status
+            log.error = error
+            if status == "sent":
+                log.provider_message_id = provider_id
+                log.sent_at = datetime.now(timezone.utc)
+                counts["sent"] += 1
+            elif status == "queued":
+                counts["queued"] += 1
+            else:
+                counts["failed"] += 1
             db.session.commit()
-            continue
-        status, provider_id, error = _deliver(log.channel, log.recipient, log.body)
-        log.status = status
-        log.error = error
-        if status == "sent":
-            log.provider_message_id = provider_id
-            log.sent_at = datetime.now(timezone.utc)
-            counts["sent"] += 1
-        elif status == "queued":
-            counts["queued"] += 1
-        else:
-            counts["failed"] += 1
-        db.session.commit()
+        except Exception as exc:
+            # Per-row isolation: roll back only this row's transaction,
+            # best-effort mark it failed in a fresh transaction, then
+            # continue. If even that commit fails the session/DB is
+            # unusable — abort the batch loudly rather than pretend
+            # success. (Provider may have accepted before a failed
+            # commit: at-least-once, a later retry may re-send.)
+            db.session.rollback()
+            counts["commit_failures"] += 1
+            try:
+                row = db.session.get(MessageLog, log_id)
+                if row is not None:
+                    row.status = "failed"
+                    row.error = f"Outbox commit failed: {exc}"[:500]
+                    db.session.commit()
+            except Exception:
+                db.session.rollback()
+                raise
     return counts
