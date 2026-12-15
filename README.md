@@ -26,3 +26,9 @@ Sandbox E2E round trip:
 5. Verify in M-Pesa inbox: verified callback appears; exact match auto-posts (receipt created), otherwise review queue. Unverified/forged requests must 403.
 
 Messaging outbox: messages sent while `MESSAGING_WEBHOOK_URL` is unset are stored `queued` with their body and flushed by the daily `message-outbox` scheduler job once a provider is configured. `queued` never means delivered.
+
+## Privacy & compliance
+See `docs/privacy.md` for the data-protection pack (roles, retention, DSAR
+export via `GET /api/tenants/<id>/export`, breach runbook, processor
+register). Status: operational draft — requires Kenyan counsel review
+before public launch; do not treat it as a compliance claim.

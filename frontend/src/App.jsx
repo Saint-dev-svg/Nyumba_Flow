@@ -183,6 +183,7 @@ const navigationItems = [
   'M-Pesa Transactions Inbox',
   'Operations',
   'Subscription',
+  'Privacy',
 ]
 
 function PropertyOverview({ refreshKey, onNavigate }) {
@@ -4390,6 +4391,47 @@ function MpesaTransactionsPage() {
   )
 }
 
+function PrivacyPage() {
+  return (
+    <section className="management-page" aria-labelledby="privacy-heading">
+      <div className="management-page-heading">
+        <div>
+          <p className="eyebrow">Your data</p>
+          <h2 id="privacy-heading">Privacy &amp; your rights</h2>
+        </div>
+      </div>
+      <section aria-labelledby="privacy-data-heading">
+        <h3 id="privacy-data-heading">What NyumbaFlow stores</h3>
+        <p>
+          Your landlord uses NyumbaFlow to manage your tenancy: contact details,
+          lease and invoice records, payments and receipts, maintenance requests,
+          and messages sent to you about rent. We do not store your full national
+          ID number or a tenant password — portal access uses a secure link from
+          your landlord.
+        </p>
+      </section>
+      <section aria-labelledby="privacy-rights-heading">
+        <h3 id="privacy-rights-heading">Your rights</h3>
+        <p>
+          You may ask your landlord at any time to see the information held about
+          you, correct anything inaccurate, or explain how it is used. You can opt
+          out of rent-reminder messages by telling your landlord — receipts and
+          other essential tenancy notices still apply.
+        </p>
+      </section>
+      <section aria-labelledby="privacy-contact-heading">
+        <h3 id="privacy-contact-heading">Retention &amp; questions</h3>
+        <p>
+          Tenancy financial records are kept for the period required for tax and
+          audit purposes; message logs are kept for a shorter period. For any
+          privacy question, contact your landlord first — they control your
+          tenancy data. NyumbaFlow operates the platform as their processor.
+        </p>
+      </section>
+    </section>
+  )
+}
+
 function DashboardShell({ user }) {
   const { logout } = useAuth()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -4541,6 +4583,8 @@ function DashboardShell({ user }) {
             <OperationsPage />
           ) : page === 'Subscription' ? (
             <SubscriptionPage />
+          ) : page === 'Privacy' ? (
+            <PrivacyPage />
           ) : (
             null
           )}
