@@ -34,6 +34,7 @@ BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
 JOB_SCHEDULE = [
     ("monthly-drafts", time(0, 5), "today"),
     ("subscription-invoices", time(0, 10), "month_start"),
+    ("rent-due-reminders", time(8, 0), "today"),
     ("arrears-reminders", time(9, 0), "today"),
 ]
 

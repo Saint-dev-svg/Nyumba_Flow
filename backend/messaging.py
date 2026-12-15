@@ -8,7 +8,7 @@ logged (dev/null provider) — never silently dropped. Every attempt
 is written to MessageLog.
 """
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
@@ -188,9 +188,28 @@ def send_reminder(tenant_id):
     template = data.get("template", "rent_due")
     if template not in TEMPLATES:
         return jsonify({"error": f"template must be one of {', '.join(TEMPLATES)}."}), 400
+    idempotency_key = None
+    if template == "overdue":
+        # M3.1: manual overdue reminders share the scheduler's 7-day
+        # cadence: a send anchors the weekly cycle for both paths, and
+        # repeats inside the cycle return the anchoring message (200,
+        # deduplicated) without contacting the provider again.
+        business_date = datetime.now(BUSINESS_TIMEZONE).date()
+        idempotency_key = weekly_overdue_reminder_key(tenant.id, business_date)
+        if idempotency_key is None:
+            anchor = (
+                MessageLog.query.filter_by(tenant_id=tenant.id, template="overdue")
+                .filter(MessageLog.status.in_(("sent", "queued")))
+                .order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
+                .first()
+            )
+            return jsonify({
+                "message": _log_dict(anchor) if anchor else None,
+                "deduplicated": True,
+            }), 200
     log = send_tenant_message(landlord_id, tenant, template, {
         "amount": data.get("amount"), "due_date": data.get("due_date"),
-    })
+    }, idempotency_key=idempotency_key)
     db.session.commit()
     return jsonify({"message": _log_dict(log)}), 201
 
@@ -242,6 +261,8 @@ def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempot
     logs = []
     for tenant, balance in arrears_reminder_targets(landlord_id, business_date):
         key = idempotency_key_for(tenant) if idempotency_key_for else None
+        if idempotency_key_for is not None and key is None:
+            continue  # cadence gate: already reminded within this cycle
         logs.append(send_tenant_message(
             landlord_id, tenant, "overdue", {"amount": str(balance)},
             idempotency_key=key,
@@ -252,11 +273,20 @@ def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempot
 @messaging_bp.post("/arrears-reminders")
 @jwt_required()
 def send_arrears_reminders():
-    """Send an 'overdue' reminder to every tenant with an overdue issued balance."""
+    """Send an 'overdue' reminder to every tenant with an overdue issued balance.
+
+    Shares the scheduler's 7-day cadence + idempotency keys (weekly
+    cycle anchored on MessageLog history): repeated manual clicks
+    cannot bypass the cadence or duplicate a scheduled send.
+    """
     landlord_id = get_current_landlord_id()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
-    logs = send_arrears_reminders_for_landlord(landlord_id)
+    business_date = datetime.now(BUSINESS_TIMEZONE).date()
+    logs = send_arrears_reminders_for_landlord(
+        landlord_id, business_date,
+        idempotency_key_for=lambda tenant: weekly_overdue_reminder_key(tenant.id, business_date),
+    )
     db.session.commit()
     return jsonify({
         "messages": [_log_dict(log) for log in logs],
@@ -277,3 +307,114 @@ def list_message_logs():
         .all()
     )
     return jsonify({"messages": [_log_dict(l) for l in logs], "count": len(logs)}), 200
+
+
+def _paid_by_charge_subquery():
+    return (
+        db.session.query(
+            Charge.id.label("charge_id"),
+            func.coalesce(func.sum(func.coalesce(
+                PaymentAllocation.amount, 0)), 0).label("paid"),
+        )
+        .outerjoin(PaymentAllocation,
+                   PaymentAllocation.charge_id == Charge.id)
+        .group_by(Charge.id)
+        .subquery()
+    )
+
+
+def weekly_overdue_reminder_key(tenant_id, business_date):
+    """Idempotency key for this tenant's current 7-day overdue cycle, or None to skip.
+
+    Cadence is anchored on persistent MessageLog history (the most
+    recent sent/queued 'overdue' message), NOT on the oldest invoice —
+    so paying off the oldest invoice does not reset the cycle, and a
+    newly overdue invoice does not start a fresh one early. A failed
+    delivery inside the current cycle reuses its key (in-place retry);
+    sent/queued rows are terminal anchors. Returns None when a
+    sent/queued reminder was already recorded <7 days ago.
+    """
+    from datetime import timedelta
+    recent = (
+        MessageLog.query.filter_by(tenant_id=tenant_id, template="overdue")
+        .order_by(MessageLog.created_at.desc(), MessageLog.id.desc())
+        .limit(10).all()
+    )
+    def _business_day(log):
+        return log.created_at.astimezone(BUSINESS_TIMEZONE).date()
+
+    def _anchor_day(log):
+        # Prefer the cycle anchor embedded in the idempotency key
+        # (overdue:{tenant}:{anchor}) — it is in business-date terms,
+        # unlike created_at (wall clock), so explicit/backfilled
+        # business dates cadence correctly.
+        key = log.idempotency_key or ""
+        suffix = key.rsplit(":", 1)[-1]
+        try:
+            return date.fromisoformat(suffix)
+        except ValueError:
+            return _business_day(log)
+
+    for log in recent:
+        if log.status in ("sent", "queued"):
+            anchor = _anchor_day(log)
+            if (business_date - anchor).days < 7:
+                return None
+            return f"overdue:{tenant_id}:{(anchor + timedelta(days=7)).isoformat()}"
+    for log in recent:
+        if log.status == "failed" and log.idempotency_key:
+            if (business_date - _business_day(log)).days < 7:
+                return log.idempotency_key  # retry same cycle/key
+    return f"overdue:{tenant_id}:{business_date.isoformat()}"
+
+
+def rent_due_reminder_targets(landlord_id, business_date):
+    """(tenant, invoice, balance) for issued invoices due within the catch-up window.
+
+    Window: due_date in [business_date - 7 days, business_date]. This
+    recovers reminders missed during short scheduler downtime without
+    a first-deployment burst across months of old arrears (older
+    invoices are covered by the weekly overdue reminders instead, so
+    tenants are never left without communication). Paid
+    (zero-balance) and void/draft invoices excluded.
+    """
+    paid = _paid_by_charge_subquery()
+    rows = (
+        db.session.query(
+            Tenant, Invoice, func.coalesce(func.sum(Charge.amount - paid.c.paid), 0),
+        )
+        .join(Lease, Lease.tenant_id == Tenant.id)
+        .join(Invoice, Invoice.lease_id == Lease.id)
+        .join(Unit, Lease.unit_id == Unit.id)
+        .join(Property, Unit.property_id == Property.id)
+        .join(Charge, Charge.invoice_id == Invoice.id)
+        .outerjoin(paid, paid.c.charge_id == Charge.id)
+        .filter(Property.owner_id == landlord_id, Tenant.owner_id == landlord_id,
+                Invoice.status == "issued",
+                Invoice.due_date <= business_date,
+                Invoice.due_date >= business_date - timedelta(days=7))
+        .group_by(Tenant.id, Invoice.id)
+        .having(func.coalesce(func.sum(Charge.amount - paid.c.paid), 0) > 0)
+        .order_by(Invoice.due_date, Invoice.id)
+        .all()
+    )
+    return [(tenant, invoice, balance) for tenant, invoice, balance in rows]
+
+
+def send_rent_due_reminders_for_landlord(landlord_id, business_date=None):
+    """Send 'rent_due' reminders for invoices due on/before business_date.
+
+    Stable per-invoice idempotency key ``rentdue:{invoice_id}:{due_date}``
+    — one reminder per invoice ever (failed deliveries retry in place
+    under B1 semantics). Flushes only; caller commits.
+    """
+    if business_date is None:
+        business_date = datetime.now(BUSINESS_TIMEZONE).date()
+    logs = []
+    for tenant, invoice, balance in rent_due_reminder_targets(landlord_id, business_date):
+        logs.append(send_tenant_message(
+            landlord_id, tenant, "rent_due",
+            {"amount": str(balance), "due_date": invoice.due_date.isoformat()},
+            idempotency_key=f"rentdue:{invoice.id}:{invoice.due_date.isoformat()}",
+        ))
+    return logs

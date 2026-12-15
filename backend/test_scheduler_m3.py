@@ -23,6 +23,12 @@ def app():
     return create_test_app()
 
 
+def _clear_occurrence(job_name, scheduled_for):
+    """Remove prior runs' rows for this occurrence (shared test DB)."""
+    ScheduledJobRun.query.filter_by(job_name=job_name, scheduled_for=scheduled_for).delete()
+    db.session.commit()
+
+
 def at(day, hh, mm):
     return datetime(day.year, day.month, day.day, hh, mm, tzinfo=NAIROBI)
 
@@ -42,8 +48,11 @@ def test_due_occurrences_each_window():
     assert names(at(day, 9, 0)) == [
         ("monthly-drafts", day),
         ("subscription-invoices", date(2026, 3, 1)),
+        ("rent-due-reminders", day),
         ("arrears-reminders", day),
     ]
+    assert ("rent-due-reminders", day) not in names(at(day, 7, 59))
+    assert ("rent-due-reminders", day) in names(at(day, 8, 0))
 
 
 def test_due_occurrences_subscription_month_boundary():
@@ -71,6 +80,9 @@ def test_loop_executes_due_job_once_and_stops_gracefully(app, monkeypatch):
     # occurrences already succeeded by earlier runs of this test.
     future = date(2099, 1, 15) + timedelta(days=uuid.uuid4().int % 300)
     with app.app_context():
+        _clear_occurrence("arrears-reminders", future)
+        _clear_occurrence("monthly-drafts", future)
+        _clear_occurrence("subscription-invoices", future.replace(day=1))
         ticks = run_loop(
             stop_event=stop,
             now_fn=lambda: at(future, 10, 0),
@@ -91,6 +103,7 @@ def test_loop_max_ticks_and_duplicate_skip(app, monkeypatch):
     )
     future = date(2099, 2, 20) + timedelta(days=uuid.uuid4().int % 300)
     with app.app_context():
+        _clear_occurrence("monthly-drafts", future)
         ticks = run_loop(now_fn=lambda: at(future, 8, 0), tick_seconds=0, max_ticks=2)
     assert ticks == 2
     assert calls == [future]  # second tick: occurrence already succeeded → skipped
@@ -114,6 +127,7 @@ def test_monthly_drafts_landlord_failure_fails_occurrence_then_retry(app, monkey
         db.session.add(landlord)
         db.session.commit()
         monkeypatch.setattr(scheduler_jobs, "_landlord_ids", lambda: [landlord.id])
+        _clear_occurrence("monthly-drafts", occurrence)
         with pytest.raises(RuntimeError, match="failed for landlords"):
             run_registered_job("monthly-drafts", occurrence)
         run = ScheduledJobRun.query.filter_by(
@@ -129,7 +143,7 @@ def test_monthly_drafts_landlord_failure_fails_occurrence_then_retry(app, monkey
 def test_run_once_cli(app, monkeypatch, capsys):
     monkeypatch.setattr(app_module, "create_app", lambda *a, **k: app)
     monkeypatch.setattr(scheduler_jobs, "_landlord_ids", lambda: [])
-    cli_date = (date(2099, 4, 15) + timedelta(days=uuid.uuid4().int % 300)).isoformat()
+    cli_date = (date(2200, 4, 15) + timedelta(days=uuid.uuid4().int % 300)).isoformat()
     rc = main(["run-once", "monthly-drafts", "--date", cli_date])
     assert rc == 0
     out = capsys.readouterr().out

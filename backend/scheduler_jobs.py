@@ -29,7 +29,10 @@ from sqlalchemy.exc import IntegrityError
 
 from billing import generate_subscription_invoice_for_landlord
 from extensions import db
-from messaging import send_arrears_reminders_for_landlord
+from messaging import (
+    send_arrears_reminders_for_landlord, send_rent_due_reminders_for_landlord,
+    weekly_overdue_reminder_key,
+)
 from models import ScheduledJobRun, Subscription, User
 from utility_billing import generate_monthly_drafts_for_landlord
 
@@ -189,6 +192,29 @@ def _monthly_drafts_job(business_date):
         # Occurrence must FAIL (retryable next tick), not succeed-and-skip:
         # per-landlord work is idempotent, so a retry only fills the gaps.
         raise RuntimeError(f"monthly-drafts failed for landlords: {failed_ids}")
+    return counts
+
+
+@register_job("rent-due-reminders")
+def _rent_due_reminders_job(business_date):
+    counts = {"landlords": 0, "messages": 0, "sent": 0, "queued": 0, "failed": 0, "skipped": 0, "failed_landlords": 0}
+    failed_ids = []
+    for landlord_id in _landlord_ids():
+        counts["landlords"] += 1
+        try:
+            logs = send_rent_due_reminders_for_landlord(landlord_id, business_date)
+            db.session.commit()  # small unit: one landlord per transaction
+        except Exception:
+            db.session.rollback()
+            counts["failed_landlords"] += 1
+            failed_ids.append(landlord_id)
+            continue
+        for log in logs:
+            counts["messages"] += 1
+            if log.status in counts:
+                counts[log.status] += 1
+    if failed_ids:
+        raise RuntimeError(f"rent-due-reminders failed for landlords: {failed_ids}")
     return counts
 
 

@@ -175,10 +175,12 @@ def test_messaging_whatsapp_first_optout_and_arrears(app, landlord_and_tokens):
 
         r3 = client.post("/api/messaging/arrears-reminders", headers=headers)
         assert r3.status_code == 201
-        assert r3.get_json()["count"] >= 1
+        # Shared 7-day cadence: the direct 'overdue' reminder above anchors
+        # this tenant's cycle today, so the bulk endpoint sends nothing new.
+        assert r3.get_json()["count"] == 0
 
         logs = client.get("/api/messaging/logs", headers=headers)
-        assert logs.status_code == 200 and logs.get_json()["count"] >= 3
+        assert logs.status_code == 200 and logs.get_json()["count"] >= 2
 
 
 def test_security_headers_and_db_health_gating(app):

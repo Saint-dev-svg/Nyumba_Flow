@@ -4,7 +4,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal
-from threading import Barrier
+from threading import Event
 
 import pytest
 from flask_jwt_extended import create_access_token
@@ -525,11 +525,18 @@ def test_concurrent_generation_creates_one_draft_pair(app, cleanup_records):
         reading = save_reading(client, headers, property_id, unit_id)
         assert reading.status_code == 200
 
-    barrier = Barrier(3)
+    # Deterministic rendezvous: each worker signals readiness, then blocks
+    # on a release gate; the main thread releases both simultaneously.
+    # (A Barrier party timing out under load breaks the barrier for every
+    # waiter — events fail only the waiter that actually times out.)
+    ready = [Event(), Event()]
+    go = Event()
     executor = ThreadPoolExecutor(max_workers=2)
     try:
-        def generate():
-            barrier.wait(timeout=15)
+        def generate(index):
+            ready[index].set()
+            if not go.wait(timeout=60):
+                raise TimeoutError("concurrency test release gate timed out")
             with app.test_client() as client:
                 return client.post(
                     "/api/invoices/generate-monthly",
@@ -537,10 +544,13 @@ def test_concurrent_generation_creates_one_draft_pair(app, cleanup_records):
                     headers=headers,
                 )
 
-        futures = [executor.submit(generate) for _ in range(2)]
-        barrier.wait(timeout=15)
-        responses = [future.result(timeout=30) for future in futures]
+        futures = [executor.submit(generate, i) for i in range(2)]
+        for event in ready:
+            assert event.wait(timeout=60), "worker did not reach the gate"
+        go.set()
+        responses = [future.result(timeout=120) for future in futures]
     finally:
+        go.set()
         executor.shutdown(wait=True, cancel_futures=True)
 
     assert [response.status_code for response in responses] == [200, 200]
