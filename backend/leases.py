@@ -256,3 +256,63 @@ def end_lease(lease_id):
         "message": "Lease ended successfully.",
         "lease": _lease_to_dict(lease),
     }), 200
+
+
+@leases_bp.patch("/<int:lease_id>")
+@jwt_required()
+def update_lease(lease_id):
+    """Edit monthly rent and/or start/end dates (M2).
+
+    Unit/tenant reassignment is intentionally not editable here.
+    Active leases are overlap-rechecked under the unit row lock.
+    """
+    landlord_id = get_current_landlord_id()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    lease = _owned_lease_query(landlord_id).filter(Lease.id == lease_id).first()
+    if lease is None:
+        return jsonify({"error": "Lease not found."}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data or set(data) - {"monthly_rent", "start_date", "end_date"}:
+        return jsonify({"error": "Provide monthly_rent, start_date and/or end_date only."}), 400
+
+    new_rent = lease.monthly_rent
+    new_start = lease.start_date
+    new_end = lease.end_date
+    if "monthly_rent" in data:
+        new_rent, error = _parse_rent(data["monthly_rent"])
+        if error:
+            return jsonify({"error": error}), 400
+    if "start_date" in data:
+        new_start, error = _parse_date(data["start_date"], "Start date")
+        if error:
+            return jsonify({"error": error}), 400
+    if "end_date" in data:
+        new_end, error = _parse_date(data["end_date"], "End date", optional=True)
+        if error:
+            return jsonify({"error": error}), 400
+    if new_end is not None and new_end < new_start:
+        return jsonify({"error": "End date cannot be before start date."}), 400
+
+    if lease.is_active and ("start_date" in data or "end_date" in data):
+        unit = Unit.query.filter_by(id=lease.unit_id).with_for_update().first()
+        if unit is None or not unit.is_active:
+            return jsonify({"error": "The unit is unavailable for leasing."}), 409
+        db.session.refresh(lease)
+        overlap = Lease.query.filter(
+            Lease.unit_id == lease.unit_id,
+            Lease.id != lease.id,
+            Lease.is_active.is_(True),
+            or_(Lease.end_date.is_(None), Lease.end_date >= new_start),
+        )
+        if new_end is not None:
+            overlap = overlap.filter(Lease.start_date <= new_end)
+        if overlap.first() is not None:
+            db.session.rollback()
+            return jsonify({"error": "This lease overlaps another active lease for the unit."}), 409
+
+    lease.monthly_rent = new_rent
+    lease.start_date = new_start
+    lease.end_date = new_end
+    db.session.commit()
+    return jsonify({"message": "Lease updated successfully.", "lease": _lease_to_dict(lease)}), 200

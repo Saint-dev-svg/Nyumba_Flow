@@ -237,6 +237,8 @@ def test_statement_defaults_to_all_available_issued_history_and_summarizes_alloc
             "email": tenant.email,
             "phone_number": tenant.phone_number,
             "national_id_last4": tenant.national_id_last4,
+            "whatsapp_enabled": bool(getattr(tenant, "whatsapp_enabled", False)),
+            "messaging_opt_out": bool(getattr(tenant, "messaging_opt_out", False)),
             "created_at": tenant.created_at.isoformat(),
         }
         payment_id = payment.id

@@ -951,6 +951,24 @@ function TenantsPage() {
               {!isEditing && (
                 <div className="tenant-detail-actions">
                   <button className="secondary-button compact-button" type="button" onClick={() => setShowStatement(true)}>View statement</button>
+                  <button
+                    className="secondary-button compact-button"
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const invite = await apiRequest('/api/tenant-portal/invitations', {
+                          method: 'POST',
+                          authenticated: true,
+                          body: { tenant_id: tenantDetails.tenant.id },
+                        })
+                        window.prompt('Tenant portal link (also emailed to the tenant):', invite.portal_url)
+                      } catch (error) {
+                        window.alert(error.message || 'Could not create a portal invitation.')
+                      }
+                    }}
+                  >
+                    Send portal invite
+                  </button>
                   <button className="primary-button compact-button" type="button" onClick={() => setIsEditing(true)}>Edit details</button>
                 </div>
               )}

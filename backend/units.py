@@ -143,3 +143,51 @@ def list_units(property_id):
         "units": [unit_to_dict(unit) for unit in units],
         "count": len(units),
     }), 200
+
+
+@units_bp.patch("/<int:unit_id>")
+@jwt_required()
+def update_unit(property_id, unit_id):
+    from models import Lease
+    owner_id = get_current_landlord_id()
+    if owner_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    property_obj = get_owned_property(property_id, owner_id)
+    if property_obj is None:
+        return jsonify({"error": "Property not found."}), 404
+    unit = Unit.query.filter_by(id=unit_id, property_id=property_obj.id).first()
+    if unit is None:
+        return jsonify({"error": "Unit not found."}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data or set(data) - {"unit_number", "bedrooms", "monthly_rent", "is_active"}:
+        return jsonify({"error": "Provide unit_number, bedrooms, monthly_rent and/or is_active only."}), 400
+    if "unit_number" in data:
+        if not isinstance(data["unit_number"], str) or not data["unit_number"].strip() or len(data["unit_number"].strip()) > 50:
+            return jsonify({"error": "Unit number is required and must be at most 50 characters."}), 400
+        unit.unit_number = data["unit_number"].strip()
+    if "bedrooms" in data:
+        if isinstance(data["bedrooms"], bool) or not isinstance(data["bedrooms"], int) or data["bedrooms"] < 0:
+            return jsonify({"error": "Bedrooms must be a whole non-negative number."}), 400
+        unit.bedrooms = data["bedrooms"]
+    if "monthly_rent" in data:
+        if isinstance(data["monthly_rent"], bool) or data["monthly_rent"] is None:
+            return jsonify({"error": "Monthly rent is required."}), 400
+        try:
+            rent = Decimal(str(data["monthly_rent"]))
+        except (InvalidOperation, ValueError):
+            return jsonify({"error": "Monthly rent must be a valid number."}), 400
+        if not rent.is_finite() or rent < 0 or rent.as_tuple().exponent < -2 or rent > Decimal("9999999999.99"):
+            return jsonify({"error": "Monthly rent must be a finite, non-negative amount with at most two decimal places."}), 400
+        unit.monthly_rent = rent
+    if "is_active" in data:
+        if not isinstance(data["is_active"], bool):
+            return jsonify({"error": "is_active must be a boolean."}), 400
+        if data["is_active"] is False and Lease.query.filter_by(unit_id=unit.id, is_active=True).first() is not None:
+            return jsonify({"error": "Cannot deactivate a unit with an active lease."}), 409
+        unit.is_active = data["is_active"]
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "A unit with this number already exists in this property."}), 409
+    return jsonify({"message": "Unit updated successfully.", "unit": unit_to_dict(unit)}), 200

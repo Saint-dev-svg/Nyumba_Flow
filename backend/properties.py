@@ -106,3 +106,31 @@ def list_properties():
         ],
         "count": len(properties),
     }), 200
+
+
+@properties_bp.patch("/<int:property_id>")
+@jwt_required()
+def update_property(property_id):
+    owner_id = get_current_landlord_id()
+    if owner_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    property_obj = Property.query.filter_by(id=property_id, owner_id=owner_id).first()
+    if property_obj is None:
+        return jsonify({"error": "Property not found."}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data or set(data) - {"name", "address"}:
+        return jsonify({"error": "Provide name and/or address only."}), 400
+    if "name" in data:
+        if not isinstance(data["name"], str) or not data["name"].strip() or len(data["name"].strip()) > 150:
+            return jsonify({"error": "Property name is required and must be at most 150 characters."}), 400
+        property_obj.name = data["name"].strip()
+    if "address" in data:
+        if not isinstance(data["address"], str) or not data["address"].strip() or len(data["address"].strip()) > 255:
+            return jsonify({"error": "Property address is required and must be at most 255 characters."}), 400
+        property_obj.address = data["address"].strip()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "You already have a property with this name."}), 409
+    return jsonify({"message": "Property updated successfully.", "property": property_to_dict(property_obj)}), 200

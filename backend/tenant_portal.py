@@ -13,12 +13,12 @@ from decimal import Decimal
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required
 
-from authorization import get_current_landlord_id
+from authorization import get_current_landlord_id, require_landlord_account
 from extensions import db
 from mailer import send_email
 from models import (
-    Lease, Payment, PropertyPayBillConfiguration, Tenant, TenantAccessToken,
-    Unit, Invoice, Charge, PaymentAllocation,
+    Lease, MaintenanceRequest, Payment, PropertyPayBillConfiguration, Tenant, TenantAccessToken,
+    Unit, Invoice, Charge, PaymentAllocation, record_audit,
 )
 
 tenant_portal_bp = Blueprint("tenant_portal", __name__, url_prefix="/api/tenant-portal")
@@ -57,7 +57,11 @@ def _open_balance(tenant_id):
         paid = Decimal("0.00")
         for charge in inv.charges:
             billed += Decimal(charge.amount)
-            paid += sum((Decimal(a.amount) for a in charge.allocations), Decimal("0.00"))
+            paid += sum(
+                (Decimal(a.amount) for a in charge.allocations
+                 if a.payment is not None and a.payment.tenant_id == inv.lease.tenant_id),
+                Decimal("0.00"),
+            )
         balance = billed - paid
         if balance > 0:
             total += balance
@@ -71,7 +75,10 @@ def _open_balance(tenant_id):
 
 
 def _paybill_info(tenant):
-    lease = Lease.query.filter_by(tenant_id=tenant.id, is_active=True).first()
+    lease = (
+        Lease.query.filter_by(tenant_id=tenant.id, is_active=True)
+        .order_by(Lease.start_date.desc(), Lease.id.desc()).first()
+    )
     if lease is None:
         return None
     unit = db.session.get(Unit, lease.unit_id)
@@ -90,7 +97,8 @@ def _paybill_info(tenant):
 @tenant_portal_bp.post("/invitations")
 @jwt_required()
 def create_invitation():
-    landlord_id = get_current_landlord_id()
+    # Landlord account only (managers cannot mint tenant bearer tokens).
+    landlord_id = require_landlord_account()
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
     data = request.get_json(silent=True) or {}
@@ -100,6 +108,11 @@ def create_invitation():
     tenant = Tenant.query.filter_by(id=tenant_id, owner_id=landlord_id).first()
     if tenant is None:
         return jsonify({"error": "Tenant not found."}), 404
+    # Supersede any previously issued links for this tenant.
+    now = datetime.now(timezone.utc)
+    TenantAccessToken.query.filter_by(
+        tenant_id=tenant.id, landlord_id=landlord_id, revoked_at=None,
+    ).update({"revoked_at": now}, synchronize_session=False)
     raw = secrets.token_urlsafe(32)
     record = TenantAccessToken(
         tenant_id=tenant.id, landlord_id=landlord_id,
@@ -107,6 +120,7 @@ def create_invitation():
         expires_at=datetime.now(timezone.utc) + timedelta(days=30),
     )
     db.session.add(record)
+    record_audit(landlord_id, landlord_id, "tenant_portal_invite", "tenant", tenant.id, {})
     db.session.commit()
     base = os.getenv("APP_BASE_URL", "http://localhost:5173").rstrip("/")
     link = f"{base}/tenant-portal?token={raw}"
@@ -174,3 +188,81 @@ def portal_receipts():
             } if p.receipt else None,
         })
     return jsonify({"receipts": out, "count": len(out)}), 200
+
+
+@tenant_portal_bp.post("/invitations/revoke")
+@jwt_required()
+def revoke_invitations():
+    """Revoke all active portal links for a tenant (landlord only)."""
+    landlord_id = require_landlord_account()
+    if landlord_id is None:
+        return jsonify({"error": "An authenticated landlord account is required."}), 403
+    data = request.get_json(silent=True) or {}
+    tenant_id = data.get("tenant_id")
+    if isinstance(tenant_id, bool) or not isinstance(tenant_id, int):
+        return jsonify({"error": "tenant_id is required."}), 400
+    tenant = Tenant.query.filter_by(id=tenant_id, owner_id=landlord_id).first()
+    if tenant is None:
+        return jsonify({"error": "Tenant not found."}), 404
+    now = datetime.now(timezone.utc)
+    count = TenantAccessToken.query.filter_by(
+        tenant_id=tenant.id, landlord_id=landlord_id, revoked_at=None,
+    ).update({"revoked_at": now}, synchronize_session=False)
+    record_audit(landlord_id, landlord_id, "tenant_portal_revoke", "tenant", tenant.id, {"revoked": count})
+    db.session.commit()
+    return jsonify({"tenant_id": tenant.id, "revoked": count}), 200
+
+
+def _latest_active_lease(tenant_id):
+    return (
+        Lease.query.filter_by(tenant_id=tenant_id, is_active=True)
+        .order_by(Lease.start_date.desc(), Lease.id.desc()).first()
+    )
+
+
+@tenant_portal_bp.post("/maintenance")
+def submit_maintenance():
+    """Tenant submits a maintenance request against their latest lease."""
+    tenant, _record = _current_tenant()
+    if tenant is None:
+        return jsonify({"error": "Invalid or expired tenant portal token."}), 401
+    data = request.get_json(silent=True) or {}
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 150:
+        return jsonify({"error": "title is required and must be at most 150 characters."}), 400
+    priority = data.get("priority", "normal")
+    if priority not in ("low", "normal", "high", "urgent"):
+        return jsonify({"error": "Invalid priority."}), 400
+    lease = _latest_active_lease(tenant.id)
+    if lease is None:
+        return jsonify({"error": "No active lease on file."}), 400
+    unit = db.session.get(Unit, lease.unit_id)
+    req = MaintenanceRequest(
+        property_id=unit.property_id, unit_id=unit.id, tenant_id=tenant.id,
+        title=title.strip(),
+        description=data.get("description") if isinstance(data.get("description"), str) else None,
+        priority=priority,
+    )
+    db.session.add(req)
+    db.session.commit()
+    return jsonify({"request": {
+        "id": req.id, "title": req.title, "description": req.description,
+        "priority": req.priority, "status": req.status,
+        "created_at": req.created_at.isoformat(),
+    }}), 201
+
+
+@tenant_portal_bp.get("/maintenance")
+def list_maintenance():
+    tenant, _record = _current_tenant()
+    if tenant is None:
+        return jsonify({"error": "Invalid or expired tenant portal token."}), 401
+    rows = (
+        MaintenanceRequest.query.filter_by(tenant_id=tenant.id)
+        .order_by(MaintenanceRequest.created_at.desc()).all()
+    )
+    return jsonify({"requests": [{
+        "id": r.id, "title": r.title, "description": r.description,
+        "priority": r.priority, "status": r.status,
+        "created_at": r.created_at.isoformat(),
+    } for r in rows], "count": len(rows)}), 200

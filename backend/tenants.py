@@ -20,6 +20,8 @@ _EDITABLE_FIELDS = {
     "email",
     "phone_number",
     "national_id_last4",
+    "whatsapp_enabled",
+    "messaging_opt_out",
 }
 _ZERO = Decimal("0.00")
 _STATEMENT_TIMEZONE = ZoneInfo("Africa/Nairobi")
@@ -33,6 +35,8 @@ def _tenant_to_dict(tenant):
         "email": tenant.email,
         "phone_number": tenant.phone_number,
         "national_id_last4": tenant.national_id_last4,
+        "whatsapp_enabled": bool(getattr(tenant, "whatsapp_enabled", False)),
+        "messaging_opt_out": bool(getattr(tenant, "messaging_opt_out", False)),
         "created_at": tenant.created_at.isoformat(),
     }
 
@@ -65,6 +69,12 @@ def _validate_fields(data, *, partial=False):
         if len(email) > 255 or not email or "@" not in email or any(c.isspace() for c in email):
             return None, "A valid email address is required."
         values["email"] = email
+
+    for field in ("whatsapp_enabled", "messaging_opt_out"):
+        if field in data:
+            if not isinstance(data[field], bool):
+                return None, f"{field.replace('_', ' ').capitalize()} must be a boolean."
+            values[field] = data[field]
 
     for field, max_length in (("phone_number", 30), ("national_id_last4", 4)):
         if field not in data:
