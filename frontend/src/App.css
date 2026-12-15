@@ -4272,3 +4272,76 @@ button.nav-item {
 .chart-bar-fill { display: block; height: 100%; border-radius: 999px; background: var(--gradient-accent); }
 .property-card { transition: transform 0.15s ease, box-shadow 0.15s ease; }
 .property-card:hover { transform: translateY(-1px); box-shadow: var(--shadow-lift); }
+
+/* Premium P3: core pages — gradient primary actions, card lift, section rules */
+.primary-button {
+  background: var(--gradient-accent);
+  border-color: transparent;
+}
+.primary-button:hover:not(:disabled) { filter: brightness(1.07); }
+.management-page-heading h2 {
+  letter-spacing: -0.4px;
+}
+.management-form {
+  box-shadow: var(--shadow-panel);
+}
+.property-card, .tenant-list-card, .lease-list-card, .invoice-list-card, .payment-history-card {
+  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+.property-card:hover, .tenant-list-card:hover, .lease-list-card:hover,
+.invoice-list-card:hover, .payment-history-card:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-lift);
+  border-color: var(--color-border-strong);
+}
+.status-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  margin-right: 5px;
+  flex: none;
+}
+
+/* Premium P4: financial/payment surfaces */
+.report-metric-emphasis {
+  background: var(--gradient-hero);
+  border-color: transparent;
+}
+.report-metric-emphasis > span, .report-metric-emphasis small { color: rgb(255 255 255 / 78%); }
+.report-metric-emphasis strong { color: #fff; }
+.report-rate-table tbody tr { transition: background-color 0.12s ease; }
+.report-rate-table tbody tr:hover { background: var(--color-navy-soft); }
+.invoice-lifecycle.status-paid { box-shadow: inset 0 0 0 1px var(--color-success-border); }
+
+/* Premium P5: auth welcome, portal band, subscription emphasis */
+.welcome-panel {
+  background: var(--gradient-hero);
+  border-radius: var(--radius-card);
+  color: #fff;
+  padding: var(--space-6);
+}
+.welcome-panel .eyebrow, .welcome-panel .welcome-footnote { color: rgb(255 255 255 / 75%); }
+.welcome-panel h1 { color: #fff; }
+.welcome-panel .welcome-copy { color: rgb(255 255 255 / 85%); }
+.welcome-rule { background: var(--gradient-accent); }
+.tenant-portal h1 {
+  background: var(--gradient-hero);
+  color: #fff;
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+  letter-spacing: -0.4px;
+}
+.tenant-portal section {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+}
+
+/* Premium P6: final responsive/a11y polish */
+@media (max-width: 620px) {
+  .operations-card, .tenant-portal section { padding: var(--space-4); }
+  .welcome-panel { padding: var(--space-5); }
+}
