@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { apiRequest } from './api/client.js'
+import { Alert, Button } from './components/ui.jsx'
 
 export default function SubscriptionPage() {
   const [data, setData] = useState(null)
@@ -64,21 +65,21 @@ export default function SubscriptionPage() {
             {sub.billable_units} billable unit(s)
           </p>
           {sub.status === 'past_due' && (
-            <p role="alert">
+            <Alert tone="error">
               Payment overdue — access is restricted after the grace period. Pay an open invoice to restore access.
-            </p>
+            </Alert>
           )}
           {sub.status === 'cancelled' && (
-            <p role="alert">This subscription is cancelled. Reactivate to resume.</p>
+            <Alert tone="warning">This subscription is cancelled. Reactivate to resume.</Alert>
           )}
           {sub.cancel_at_period_end && sub.status !== 'cancelled' && (
             <p>Subscription will cancel at the end of the current period ({sub.current_period_end}).</p>
           )}
 
           <div>
-            <button type="button" disabled={busy} onClick={() => act('/api/billing/subscription/invoices/generate', {}, 'Invoice generated for this month.')}>
+            <Button variant="primary" compact disabled={busy} onClick={() => act('/api/billing/subscription/invoices/generate', {}, 'Invoice generated for this month.')}>
               Generate this month&apos;s invoice
-            </button>{' '}
+            </Button>{' '}
             {sub.status === 'cancelled' || sub.cancel_at_period_end ? (
               <button type="button" disabled={busy} onClick={() => act('/api/billing/subscription/reactivate', {}, 'Subscription reactivated.')}>
                 Reactivate subscription

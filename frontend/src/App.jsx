@@ -4265,6 +4265,15 @@ function DashboardShell({ user }) {
   const [selectedInvoiceId, setSelectedInvoiceId] = useState(null)
   const menuButtonRef = useRef(null)
   const activeNavRef = useRef(null)
+  const mainRef = useRef(null)
+  const [isMobileNav, setIsMobileNav] = useState(() => window.matchMedia('(max-width: 760px)').matches)
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 760px)')
+    const update = () => setIsMobileNav(query.matches)
+    query.addEventListener('change', update)
+    return () => query.removeEventListener('change', update)
+  }, [])
 
   useEffect(() => {
     if (!menuOpen) return undefined
@@ -4284,9 +4293,9 @@ function DashboardShell({ user }) {
     setPage(label)
     setSelectedInvoiceId(null)
     setMenuOpen(false)
-    if (window.matchMedia('(max-width: 760px)').matches) {
-      menuButtonRef.current?.focus()
-    }
+    // Move focus to the page landmark so screen readers announce the
+    // new view instead of dropping focus to <body> on unmount.
+    requestAnimationFrame(() => mainRef.current?.focus())
   }
 
   function openInvoice(invoiceId, purpose) {
@@ -4305,7 +4314,11 @@ function DashboardShell({ user }) {
           onClick={() => setMenuOpen(false)}
         />
       )}
-      <aside className={`app-sidebar${menuOpen ? ' is-open' : ''}`} aria-label="Main navigation">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
+      <aside
+        className={`app-sidebar${menuOpen ? ' is-open' : ''}`}
+        inert={isMobileNav && !menuOpen ? true : undefined}
+      >
         <a className="brand sidebar-brand" href="#overview" onClick={() => navigateTo('Overview')}>
           <span className="brand-mark" aria-hidden="true">N</span>
           <span>NyumbaFlow</span>
@@ -4343,7 +4356,7 @@ function DashboardShell({ user }) {
             >
               <span aria-hidden="true">{menuOpen ? '×' : '☰'}</span>
             </button>
-            <h1>{page}</h1>
+            <p className="dashboard-page-title">{page}</p>
           </div>
           <div className="account-controls">
             <div className="account-identity">
@@ -4354,7 +4367,7 @@ function DashboardShell({ user }) {
           </div>
         </header>
 
-        <main id="overview" className="overview-content">
+        <main id="main-content" ref={mainRef} tabIndex={-1} className="overview-content">
           {page === 'Overview' ? (
             <>
               <section className="overview-intro" aria-labelledby="welcome-heading">
