@@ -8,9 +8,9 @@ export default function SubscriptionPage() {
   const [message, setMessage] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [claimReference, setClaimReference] = useState('')
-  const [reconcileReference, setReconcileReference] = useState('')
-  const [reconcileNote, setReconcileNote] = useState('')
+  const [claimRefs, setClaimRefs] = useState({})
+  const [reconcileRefs, setReconcileRefs] = useState({})
+  const [reconcileNotes, setReconcileNotes] = useState({})
 
   const load = useCallback(async () => {
     try {
@@ -113,49 +113,63 @@ export default function SubscriptionPage() {
           {openInvoices.length > 0 && (
             <section aria-labelledby="claim-heading">
               <h3 id="claim-heading">Verify a payment</h3>
-              <p>Enter the M-Pesa transaction code for an open invoice. It is checked against Safaricom&apos;s callback — a typed reference alone never activates anything.</p>
-              <label>Transaction code{' '}
-                <input aria-label="M-Pesa transaction code" value={claimReference}
-                  onChange={(e) => setClaimReference(e.target.value)} placeholder="e.g. QK123ABC" />
-              </label>{' '}
-              <button
-                type="button"
-                disabled={busy || !claimReference.trim()}
-                onClick={() => act(
-                  `/api/billing/subscription/invoices/${openInvoices[0].id}/pay`,
-                  { reference: claimReference.trim() },
-                  'Payment verified and recorded.',
-                )}
-              >
-                Claim verified payment
-              </button>
-              <details>
-                <summary>Payment not showing as verified? Manual reconciliation</summary>
-                <p>For pilot operations only: records a payment without Daraja verification. It will be labelled “Manually reconciled — not Daraja verified”.</p>
-                <label>Reference{' '}
-                  <input aria-label="Manual reconciliation reference" value={reconcileReference}
-                    onChange={(e) => setReconcileReference(e.target.value)} />
-                </label>{' '}
-                <label>Note{' '}
-                  <input aria-label="Reconciliation note" value={reconcileNote}
-                    onChange={(e) => setReconcileNote(e.target.value)} />
-                </label>{' '}
-                <button
-                  type="button"
-                  disabled={busy || !reconcileReference.trim()}
-                  onClick={async () => {
-                    await act(
-                      `/api/billing/subscription/invoices/${openInvoices[0].id}/reconcile`,
-                      { amount: openInvoices[0].amount_due, reference: reconcileReference.trim(), note: reconcileNote.trim() || undefined },
-                      'Manually reconciled (not Daraja verified).',
-                    )
-                    setReconcileReference('')
-                    setReconcileNote('')
-                  }}
-                >
-                  Record manual reconciliation
-                </button>
-              </details>
+              <p>Enter the M-Pesa transaction code for the specific invoice. It is checked against Safaricom&apos;s callback — a typed reference alone never activates anything.</p>
+              {openInvoices.map((inv) => (
+                <div key={inv.id}>
+                  <p>
+                    Invoice {inv.id} ({inv.period_start} to {inv.period_end}, KES {inv.amount_due})
+                    {inv.payment_code && <> — code <strong>{inv.payment_code}</strong></>}
+                  </p>
+                  <label>Transaction code{' '}
+                    <input
+                      aria-label={`M-Pesa transaction code for invoice ${inv.id}`}
+                      value={claimRefs[inv.id] || ''}
+                      onChange={(e) => setClaimRefs((current) => ({ ...current, [inv.id]: e.target.value }))}
+                      placeholder="e.g. QK123ABC"
+                    />
+                  </label>{' '}
+                  <button
+                    type="button"
+                    disabled={busy || !(claimRefs[inv.id] || '').trim()}
+                    onClick={() => act(
+                      `/api/billing/subscription/invoices/${inv.id}/pay`,
+                      { reference: (claimRefs[inv.id] || '').trim() },
+                      'Payment verified and recorded.',
+                    )}
+                  >
+                    Claim verified payment
+                  </button>{' '}
+                  <details>
+                    <summary>Manual reconciliation for invoice {inv.id}</summary>
+                    <p>For pilot operations only: records a payment without Daraja verification. It will be labelled “Manually reconciled — not Daraja verified”.</p>
+                    <label>Reference{' '}
+                      <input aria-label={`Manual reconciliation reference for invoice ${inv.id}`}
+                        value={reconcileRefs[inv.id] || ''}
+                        onChange={(e) => setReconcileRefs((current) => ({ ...current, [inv.id]: e.target.value }))} />
+                    </label>{' '}
+                    <label>Note{' '}
+                      <input aria-label={`Reconciliation note for invoice ${inv.id}`}
+                        value={reconcileNotes[inv.id] || ''}
+                        onChange={(e) => setReconcileNotes((current) => ({ ...current, [inv.id]: e.target.value }))} />
+                    </label>{' '}
+                    <button
+                      type="button"
+                      disabled={busy || !(reconcileRefs[inv.id] || '').trim()}
+                      onClick={async () => {
+                        await act(
+                          `/api/billing/subscription/invoices/${inv.id}/reconcile`,
+                          { amount: inv.amount_due, reference: (reconcileRefs[inv.id] || '').trim(), note: (reconcileNotes[inv.id] || '').trim() || undefined },
+                          'Manually reconciled (not Daraja verified).',
+                        )
+                        setReconcileRefs((current) => ({ ...current, [inv.id]: '' }))
+                        setReconcileNotes((current) => ({ ...current, [inv.id]: '' }))
+                      }}
+                    >
+                      Record manual reconciliation
+                    </button>
+                  </details>
+                </div>
+              ))}
             </section>
           )}
 
