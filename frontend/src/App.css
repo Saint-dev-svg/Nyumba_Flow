@@ -120,16 +120,8 @@
 }
 
 .form-heading h2,
-.signed-in-state h2 {
-  font-size: 28px;
-  line-height: 1.2;
-  letter-spacing: -0.8px;
-}
 
 .form-heading .eyebrow,
-.signed-in-state .eyebrow {
-  margin-bottom: 11px;
-}
 
 .form-intro {
   margin: 11px 0 27px;
@@ -274,9 +266,6 @@
   background: var(--color-accent);
 }
 
-.signed-in-state .secondary-button {
-  margin-top: 5px;
-}
 
 .site-footer {
   min-height: 62px;
@@ -4225,3 +4214,8 @@ button.nav-item {
 .tenant-portal section { margin-top: var(--space-6); }
 .tenant-portal ul { padding-left: var(--space-5); }
 .tenant-portal li { margin-bottom: var(--space-2); }
+
+/* Stage H: touch targets */
+.text-button { min-height: 36px; display: inline-flex; align-items: center; }
+.tenant-notification-dismiss { min-width: 36px; min-height: 36px; }
+.remove-charge-button { min-height: 36px; }

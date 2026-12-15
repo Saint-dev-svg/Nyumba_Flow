@@ -495,7 +495,7 @@ function UnitForm({ propertyId, onCancel, onCreated }) {
         <button className="text-button" type="button" onClick={onCancel} disabled={isSaving}>Cancel</button>
       </div>
       {error && <div className="form-error" role="alert">{error}</div>}
-      <div className="management-fields unit-fields">
+      <div className="management-fields">
         <div className="field-group">
           <label htmlFor="unit-number">Unit number</label>
           <input id="unit-number" name="unit_number" value={unitNumber} maxLength={50} autoComplete="off" disabled={isSaving} required onChange={(event) => setUnitNumber(event.target.value)} />
@@ -1787,7 +1787,7 @@ function LeasesPage() {
                 <h2 id="lease-detail-heading">{tenantById.get(selectedLease.tenant_id)?.full_name || 'Tenant unavailable'}</h2>
                 <p>{selectedProperty?.name || 'Property unavailable'}{selectedUnit ? ` · Unit ${selectedUnit.unit_number}` : ''}</p>
               </div>
-              <span className={`status-pill lease-status${selectedLease.is_active ? ' is-active' : ''}`}>
+              <span className={`status-pill${selectedLease.is_active ? ' is-active' : ''}`}>
                 {selectedLease.is_active ? 'Active' : 'Inactive'}
               </span>
             </div>
@@ -2631,7 +2631,7 @@ function FinancialOverviewPage() {
           <section className="report-section" aria-labelledby="collection-rate-heading">
             <div className="report-section-heading"><div><h3 id="collection-rate-heading">Collection rates</h3><p>Each rate uses billed amounts for the selected month as its denominator. A dash means there was no billed amount.</p></div></div>
             <div className="report-rate-explanation"><p><strong>Current collection on this month’s invoices:</strong> allocations currently applied to invoices issued this month ÷ this month’s billed amount.</p><p><strong>Allocated during this month:</strong> allocations created this month ÷ this month’s billed amount. This can exceed 100% when older arrears are collected.</p></div>
-            <div className="report-table-wrap">
+            <div className="report-table-wrap" tabIndex={0} aria-label="Collection rates table (scrollable)">
               <table className="report-rate-table">
                 <thead><tr><th scope="col">Purpose</th><th scope="col">Current on this month’s invoices</th><th scope="col">Allocated during this month</th></tr></thead>
                 <tbody>{['rent', 'utilities', 'other', 'total'].map((purpose) => (
@@ -4553,8 +4553,9 @@ function DashboardShell({ user }) {
 function AuthenticatedApp() {
   const { user } = useAuth()
   const params = new URLSearchParams(window.location.search)
-  let storedTenantToken = ''
-  try { storedTenantToken = window.sessionStorage.getItem('nyumbaflow.tenant_token') || '' } catch { storedTenantToken = '' }
+  const storedTenantToken = (() => {
+    try { return window.sessionStorage.getItem('nyumbaflow.tenant_token') || '' } catch { return '' }
+  })()
   if ((params.get('token') || storedTenantToken) && window.location.pathname.includes('tenant-portal')) {
     return <TenantPortal />
   }
