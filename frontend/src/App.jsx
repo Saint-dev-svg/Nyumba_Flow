@@ -2152,15 +2152,8 @@ function InvoiceForm({ leases, tenants, properties, units, invoices, onCancel, o
               <legend>Charge {index + 1}</legend>
               <div className={`invoice-charge-controls${charge.category === 'utilities' ? ' utilities-charge-controls' : ''}`}>
                 <div className="field-group">
-                  <label htmlFor={`charge-category-${charge.key}`}>Category</label>
-                  <select id={`charge-category-${charge.key}`} value={charge.category} disabled={isSaving} onChange={(event) => {
-                    const category = event.target.value
-                    updateCharge(charge.key, category === 'utilities'
-                      ? { category, amount: '', water: '', garbage: '' }
-                      : { category, amount: '', water: undefined, garbage: undefined })
-                  }}>
-                    <option value={purpose}>{invoiceChargeLabel(purpose)}</option>
-                  </select>
+                  <span className="field-label-like">Category</span>
+                  <span aria-label="Charge category">{invoiceChargeLabel(charge.category)}</span>
                 </div>
                 <div className="field-group charge-description-field">
                   <label htmlFor={`charge-description-${charge.key}`}>Description <span className="optional-label">Optional</span></label>
@@ -2187,7 +2180,9 @@ function InvoiceForm({ leases, tenants, properties, units, invoices, onCancel, o
                     <input id={`charge-amount-${charge.key}`} type="text" inputMode="decimal" placeholder="e.g. 15000.00" value={charge.amount} disabled={isSaving} onChange={(event) => updateCharge(charge.key, { amount: event.target.value })} />
                   </div>
                 )}
-                <button className="remove-charge-button" type="button" disabled={isSaving || charges.length === 1 || purpose === 'utilities'} aria-label={`Remove charge ${index + 1}`} onClick={() => setCharges((current) => current.filter((item) => item.key !== charge.key))}>Remove</button>
+                {purpose !== 'utilities' && charges.length > 1 && (
+                  <button className="remove-charge-button" type="button" disabled={isSaving} aria-label={`Remove charge ${index + 1}`} onClick={() => setCharges((current) => current.filter((item) => item.key !== charge.key))}>Remove</button>
+                )}
               </div>
             </fieldset>
           )
@@ -2356,7 +2351,7 @@ function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId, onNavi
     <section className="management-page" aria-labelledby="invoices-page-heading">
       <div className="management-page-heading">
         <div>
-          <p className="eyebrow">{purpose === 'rent' ? 'Rent billing' : 'Utility billing'}</p>
+          <p className="eyebrow">{purpose === 'rent' ? 'Rent billing' : purpose === 'utilities' ? 'Utility billing' : 'Manual billing'}</p>
           <h2 id="invoices-page-heading">{invoiceChargeLabel(purpose)} Invoices</h2>
           <p>{purpose === 'rent' ? 'Review rent charges, invoice lifecycle, and payment balances.' : purpose === 'utilities' ? 'Review combined water and garbage charges, breakdowns, and payment balances.' : 'Review other invoice charges, lifecycle, and payment balances.'}</p>
         </div>
@@ -2438,18 +2433,20 @@ function FinancialOverviewPage() {
   const [propertyId, setPropertyId] = useState('')
   const [reportState, setReportState] = useState({ loading: true, properties: [], report: null, error: '' })
   const [occupancy, setOccupancy] = useState(null)
+  const [occupancyError, setOccupancyError] = useState('')
   const [retryCount, setRetryCount] = useState(0)
 
   useEffect(() => {
     let isCurrent = true
     async function loadOccupancy() {
+      if (!month) { setOccupancy(null); setOccupancyError(''); return }
       try {
         const params = new URLSearchParams({ month })
         if (propertyId) params.set('property_id', propertyId)
         const result = await apiRequest(`/api/reports/occupancy?${params.toString()}`, { authenticated: true })
-        if (isCurrent) setOccupancy(result)
+        if (isCurrent) { setOccupancy(result); setOccupancyError('') }
       } catch {
-        if (isCurrent) setOccupancy(null)
+        if (isCurrent) { setOccupancy(null); setOccupancyError('Occupancy could not be loaded.') }
       }
     }
     loadOccupancy()
@@ -2459,6 +2456,10 @@ function FinancialOverviewPage() {
   useEffect(() => {
     let isCurrent = true
     async function loadReport() {
+      if (!month) {
+        setReportState({ loading: false, properties: [], report: null, error: 'Select a reporting month.' })
+        return
+      }
       setReportState((current) => ({ ...current, loading: true, error: '' }))
       try {
         const params = new URLSearchParams({ month })
@@ -2574,6 +2575,10 @@ function FinancialOverviewPage() {
             </div>
           </section>
 
+          {billed.total === '0.00' && collections.total === '0.00' && (
+            <p className="report-empty-note">No billing or collection activity this month.</p>
+          )}
+
           <section className="report-section" aria-labelledby="collections-heading">
             <div className="report-section-heading"><div><h3 id="collections-heading">Allocated during {month}</h3><p>Payment allocations created this month, including allocations to older invoices.</p></div></div>
             <div className="report-metric-grid">
@@ -2607,15 +2612,17 @@ function FinancialOverviewPage() {
               <article className="report-metric"><span>Accrual NOI (earned − incurred)</span><strong>{formatKes(report.accrual_noi_during_month ?? 0)}</strong><small>Accrual income {formatKes(report.accrual_income_during_month ?? 0)} − accrual expenses {formatKes(report.accrual_expenses_during_month ?? 0)}</small></article>
               <article className="report-metric"><span>Expenses without recorded payment date</span><strong>{formatKes(report.expenses_without_recorded_payment_date?.total ?? 0)}</strong><small>Not confirmed unpaid — payment date not recorded</small></article>
               <article className="report-metric"><span>Unallocated cash</span><strong>{report.unallocated_cash === null || report.unallocated_cash === undefined ? '—' : formatKes(report.unallocated_cash)}</strong><small>Received but not yet allocated (all-time stock)</small></article>
-              {occupancy && (
+              {occupancy ? (
                 <article className="report-metric"><span>Occupancy</span><strong>{occupancy.occupied_units}/{occupancy.total_units} units ({occupancy.occupancy_rate_percent ?? '—'}%)</strong></article>
-              )}
+              ) : occupancyError ? (
+                <article className="report-metric"><span>Occupancy</span><strong>—</strong><small>{occupancyError}</small></article>
+              ) : null}
             </div>
             {report.expenses_during_month?.by_category && Object.keys(report.expenses_during_month.by_category).length > 0 && (
               <div className="report-utility-breakdown">
                 <strong>Expenses by category</strong>
                 {Object.entries(report.expenses_during_month.by_category).map(([category, amount]) => (
-                  <span key={category}>{category} {formatKes(amount)}</span>
+                  <span key={category}>{category.replaceAll('_', ' ')} {formatKes(amount)}</span>
                 ))}
               </div>
             )}
@@ -2663,7 +2670,7 @@ function FinancialOverviewPage() {
   )
 }
 
-function ArrearsPage() {
+function ArrearsPage({ onNavigate, onOpenInvoice }) {
   const [propertyId, setPropertyId] = useState('')
   const [reportState, setReportState] = useState({
     loading: true,
@@ -2868,18 +2875,6 @@ function ArrearsPage() {
                 <span>Total overdue</span>
                 <strong>{formatKes(report.summary.total_overdue)}</strong>
               </article>
-              <div>
-                <button
-                  className="retry-button"
-                  type="button"
-                  disabled={reminderState.sending || report.invoices.length === 0}
-                  onClick={sendArrearsReminders}
-                >
-                  {reminderState.sending ? 'Sending reminders…' : 'Send arrears reminders (WhatsApp/SMS)'}
-                </button>
-                {reminderState.message && <p role="status">{reminderState.message}</p>}
-                {reminderState.error && <p role="alert">{reminderState.error}</p>}
-              </div>
               <article className="report-metric">
                 <span>Overdue tenants</span>
                 <strong>{report.summary.overdue_tenant_count}</strong>
@@ -2888,6 +2883,18 @@ function ArrearsPage() {
                 <span>Overdue invoices</span>
                 <strong>{report.summary.overdue_invoice_count}</strong>
               </article>
+            </div>
+            <div className="lease-actions">
+              <button
+                className="primary-button compact-button"
+                type="button"
+                disabled={reminderState.sending || report.invoices.length === 0}
+                onClick={sendArrearsReminders}
+              >
+                {reminderState.sending ? 'Sending reminders…' : 'Send arrears reminders (WhatsApp/SMS)'}
+              </button>
+              {reminderState.message && <p role="status">{reminderState.message}</p>}
+              {reminderState.error && <p role="alert">{reminderState.error}</p>}
             </div>
           </section>
 
@@ -2917,6 +2924,11 @@ function ArrearsPage() {
                     <li className="report-property-card" key={tenant.tenant_id}>
                       <div className="report-property-heading">
                         <h4>{tenant.tenant_name}</h4>
+                        {onNavigate && (
+                          <button type="button" className="text-button" onClick={() => onNavigate('Tenants')}>
+                            View tenant
+                          </button>
+                        )}
                         <span>
                           {formatKes(tenant.outstanding_balance)} overdue
                         </span>
@@ -2950,8 +2962,8 @@ function ArrearsPage() {
                   </div>
                 </div>
 
-                <div className="report-table-wrap">
-                  <table className="report-rate-table arrears-table">
+                <div className="report-table-wrap" tabIndex={0} aria-label="Overdue invoices table (scrollable)">
+                  <table className="report-rate-table">
                     <thead>
                       <tr>
                         <th scope="col">Tenant / Unit</th>
@@ -2970,6 +2982,14 @@ function ArrearsPage() {
                           <td>
                             <strong>{invoice.tenant_name}</strong>
                             <small>Unit {invoice.unit_number}</small>
+                            {onOpenInvoice && (
+                              <>
+                                {' '}
+                                <button type="button" className="text-button" onClick={() => onOpenInvoice(invoice.invoice_id, invoice.purpose)}>
+                                  View invoice
+                                </button>
+                              </>
+                            )}
                           </td>
                           <td>{invoice.property_name}</td>
                           <td>
@@ -3618,6 +3638,23 @@ function PaymentDetailsPage({ paymentId, onBack, onAllocated }) {
                 <div>
                   <h3 id="payment-allocation-form-heading">Allocate payment</h3>
                   <p>Remaining payment balance: <strong>{formatKes(payment.unallocated_amount)}</strong></p>
+                  {(() => {
+                    const selectedCents = eligibleCharges.reduce((sum, { charge }) => {
+                      const draft = allocations[charge.id]
+                      if (!draft?.selected) return sum
+                      const cents = moneyToCents(draft.amount || '')
+                      return cents === null ? sum : sum + cents
+                    }, 0n)
+                    const unallocatedCents = moneyToCents(payment.unallocated_amount) ?? 0n
+                    const remaining = unallocatedCents - selectedCents
+                    return (
+                      <p>
+                        Selected: <strong>{formatKes(centsToMoney(selectedCents))}</strong>
+                        {' · '}Remaining after allocation:{' '}
+                        <strong>{remaining >= 0n ? formatKes(centsToMoney(remaining)) : 'over-allocated — reduce amounts'}</strong>
+                      </p>
+                    )
+                  })()}
                 </div>
               </div>
               <ul className="payment-eligible-charge-list">
@@ -3657,6 +3694,8 @@ function PaymentDetailsPage({ paymentId, onBack, onAllocated }) {
                           autoComplete="off"
                           value={draft.amount}
                           disabled={isSaving || !draft.selected}
+                          max={charge.outstanding_balance}
+                          aria-describedby={`payment-allocation-max-${charge.id}`}
                           onChange={(event) => {
                             setError('')
                             setAllocations((current) => ({
@@ -4069,6 +4108,16 @@ function MpesaTransactionsPage() {
   const [selectedTransaction, setSelectedTransaction] = useState(null)
   const [detailState, setDetailState] = useState({ loading: false, transaction: null, error: '' })
   const [detailRetry, setDetailRetry] = useState(0)
+  const [assignLeaseByTransaction, setAssignLeaseByTransaction] = useState({})
+  const [leasesForAssign, setLeasesForAssign] = useState([])
+
+  useEffect(() => {
+    let isCurrent = true
+    apiRequest('/api/leases', { authenticated: true })
+      .then((result) => { if (isCurrent) setLeasesForAssign(result?.leases || []) })
+      .catch(() => {})
+    return () => { isCurrent = false }
+  }, [])
 
   useEffect(() => {
     let isCurrent = true
@@ -4231,11 +4280,23 @@ function MpesaTransactionsPage() {
                 )}
                 {detailState.transaction.processing_status === 'exception' && (
                   <>
-                    <button
+                    <span>
+                      <select
+                        aria-label="Lease to assign this payment to"
+                        value={assignLeaseByTransaction[detailState.transaction.id] || ''}
+                        onChange={(event) => setAssignLeaseByTransaction((current) => ({ ...current, [detailState.transaction.id]: event.target.value }))}
+                      >
+                        <option value="">Select a lease…</option>
+                        {(leasesForAssign || []).map((lease) => (
+                          <option key={lease.id} value={lease.id}>Lease #{lease.id} — unit {lease.unit_id}</option>
+                        ))}
+                      </select>{' '}
+                      <button
                       className="secondary-button compact-button"
                       type="button"
+                      disabled={!assignLeaseByTransaction[detailState.transaction.id]}
                       onClick={async () => {
-                        const leaseId = window.prompt('Enter the lease ID to assign this payment to:')
+                        const leaseId = assignLeaseByTransaction[detailState.transaction.id]
                         if (!leaseId) return
                         try {
                           await apiRequest(`/api/mpesa/transactions/${detailState.transaction.id}/assign`, {
@@ -4248,8 +4309,9 @@ function MpesaTransactionsPage() {
                         }
                       }}
                     >
-                      Assign to lease…
-                    </button>
+                      Assign to lease
+                      </button>
+                    </span>
                     <button
                       className="secondary-button compact-button"
                       type="button"
@@ -4451,7 +4513,7 @@ function DashboardShell({ user }) {
           ) : page === 'Financial Overview' ? (
             <FinancialOverviewPage />
           ) : page === 'Arrears' ? (
-            <ArrearsPage />
+            <ArrearsPage onNavigate={navigateTo} onOpenInvoice={openInvoice} />
           ) : page === 'Properties' ? (
             <PropertiesPage onDataChanged={() => setDataVersion((version) => version + 1)} />
           ) : page === 'Tenants' ? (
