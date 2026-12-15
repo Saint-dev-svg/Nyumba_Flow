@@ -30,7 +30,8 @@ from sqlalchemy.exc import IntegrityError
 from billing import generate_subscription_invoice_for_landlord
 from extensions import db
 from messaging import (
-    send_arrears_reminders_for_landlord, send_rent_due_reminders_for_landlord,
+    flush_queued_messages, send_arrears_reminders_for_landlord,
+    send_rent_due_reminders_for_landlord,
     weekly_overdue_reminder_key,
 )
 from models import ScheduledJobRun, Subscription, User
@@ -276,3 +277,9 @@ def run_registered_job(job_name, scheduled_for):
     if job_name not in JOB_REGISTRY:
         raise KeyError(f"Unknown scheduled job: {job_name}")
     return run_scheduled_job(job_name, scheduled_for, JOB_REGISTRY[job_name])
+
+
+@register_job("message-outbox")
+def _message_outbox_job(business_date):
+    """Flush queued messages (provider configured after they queued)."""
+    return flush_queued_messages(limit=100)

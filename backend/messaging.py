@@ -98,6 +98,7 @@ def send_tenant_message(landlord_id, tenant, template, params=None, idempotency_
         # always overwrites channel before the final flush.
         channel="sms" if idempotency_key else None,
         recipient=tenant.phone_number, idempotency_key=idempotency_key,
+        body=text,
     )
     if idempotency_key:
         existing = MessageLog.query.filter_by(idempotency_key=idempotency_key).first()
@@ -418,3 +419,42 @@ def send_rent_due_reminders_for_landlord(landlord_id, business_date=None):
             idempotency_key=f"rentdue:{invoice.id}:{invoice.due_date.isoformat()}",
         ))
     return logs
+
+
+def flush_queued_messages(limit=100):
+    """Outbox flush (M5): re-attempt delivery of queued messages.
+
+    Oldest first, committed per row (small independently-committed
+    units). Outcomes: sent → terminal; failed → retryable via the B1
+    failed-row path; queued again (webhook still unset) → stays queued
+    for the next flush. Legacy queued rows without a stored body are
+    marked failed with an explicit reason (content cannot be
+    reconstructed safely). Returns counts dict.
+    """
+    counts = {"attempted": 0, "sent": 0, "queued": 0, "failed": 0}
+    rows = (
+        MessageLog.query.filter_by(status="queued")
+        .order_by(MessageLog.created_at.asc(), MessageLog.id.asc())
+        .limit(limit).all()
+    )
+    for log in rows:
+        counts["attempted"] += 1
+        if not log.body:
+            log.status = "failed"
+            log.error = "Queued message has no stored body; cannot redeliver."
+            counts["failed"] += 1
+            db.session.commit()
+            continue
+        status, provider_id, error = _deliver(log.channel, log.recipient, log.body)
+        log.status = status
+        log.error = error
+        if status == "sent":
+            log.provider_message_id = provider_id
+            log.sent_at = datetime.now(timezone.utc)
+            counts["sent"] += 1
+        elif status == "queued":
+            counts["queued"] += 1
+        else:
+            counts["failed"] += 1
+        db.session.commit()
+    return counts

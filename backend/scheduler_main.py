@@ -32,6 +32,7 @@ BUSINESS_TIMEZONE = ZoneInfo("Africa/Nairobi")
 # calendar month; attempted daily after its time so a failed/missed
 # 1st-of-month run is retried until it succeeds).
 JOB_SCHEDULE = [
+    ("message-outbox", time(0, 0), "today"),
     ("monthly-drafts", time(0, 5), "today"),
     ("subscription-invoices", time(0, 10), "month_start"),
     ("rent-due-reminders", time(8, 0), "today"),

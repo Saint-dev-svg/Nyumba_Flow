@@ -34,18 +34,26 @@ def at(day, hh, mm):
 
 
 def test_due_occurrences_before_first_job():
-    assert due_occurrences(at(date(2026, 3, 15), 0, 4)) == []
+    # message-outbox is due from midnight; nothing else before 00:05.
+    assert due_occurrences(at(date(2026, 3, 15), 0, 4)) == [
+        ("message-outbox", date(2026, 3, 15))
+    ]
+    assert due_occurrences(at(date(2026, 3, 15), 0, 0)) == [
+        ("message-outbox", date(2026, 3, 15))
+    ]
 
 
 def test_due_occurrences_each_window():
     day = date(2026, 3, 15)
     names = lambda now: [(n, d) for n, d in due_occurrences(now)]
-    assert names(at(day, 0, 6)) == [("monthly-drafts", day)]
+    assert names(at(day, 0, 6)) == [("message-outbox", day), ("monthly-drafts", day)]
     assert names(at(day, 0, 10)) == [
+        ("message-outbox", day),
         ("monthly-drafts", day),
         ("subscription-invoices", date(2026, 3, 1)),  # monthly occurrence keyed to period start
     ]
     assert names(at(day, 9, 0)) == [
+        ("message-outbox", day),
         ("monthly-drafts", day),
         ("subscription-invoices", date(2026, 3, 1)),
         ("rent-due-reminders", day),

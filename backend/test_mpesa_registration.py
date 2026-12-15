@@ -864,8 +864,8 @@ def test_invalid_callback_base_url_is_rejected(
     assert "MPESA_CALLBACK_BASE_URL" in response.get_json()["error"]
 
 
-@pytest.mark.parametrize("environment", ["production", ""])
-def test_non_sandbox_environment_is_rejected(
+@pytest.mark.parametrize("environment", ["staging", "live"])
+def test_invalid_environment_is_rejected(
     monkeypatch, app, registration_setup, environment
 ):
     monkeypatch.setenv("MPESA_ENVIRONMENT", environment)
@@ -878,7 +878,7 @@ def test_non_sandbox_environment_is_rejected(
     def fake_urlopen(request, timeout):
         nonlocal request_sent
         request_sent = True
-        raise AssertionError("Non-sandbox registration must not send HTTP.")
+        raise AssertionError("Invalid-environment registration must not send HTTP.")
 
     monkeypatch.setattr(mpesa_registration, "urlopen", fake_urlopen)
     with app.test_client() as client:
@@ -887,8 +887,34 @@ def test_non_sandbox_environment_is_rejected(
             headers=registration_setup["landlord_headers"],
         )
     assert response.status_code == 400
-    assert "sandbox-only" in response.get_json()["error"]
+    assert "MPESA_ENVIRONMENT" in response.get_json()["error"]
     assert not request_sent
+
+
+def test_production_environment_registers_against_production_url(
+    monkeypatch, app, registration_setup
+):
+    set_sandbox(monkeypatch)
+    monkeypatch.setenv("MPESA_ENVIRONMENT", "production")
+    mock_oauth(monkeypatch)
+    seen = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        return FakeResponse(json.dumps({
+            "ResponseCode": "0",
+            "ResponseDescription": "Success",
+        }).encode())
+
+    monkeypatch.setattr(mpesa_registration, "urlopen", fake_urlopen)
+    with app.test_client() as client:
+        response = client.post(
+            registration_path(registration_setup),
+            headers=registration_setup["landlord_headers"],
+        )
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["environment"] == "production"
+    assert seen["url"] == "https://api.safaricom.co.ke/mpesa/c2b/v1/registerurl"
 
 
 def test_unauthenticated_request_is_rejected(monkeypatch, app, registration_setup):

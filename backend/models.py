@@ -822,6 +822,9 @@ class MessageLog(db.Model):
     recipient = db.Column(db.String(120), nullable=True)
     status = db.Column(db.String(20), nullable=False, default="queued")
     provider_message_id = db.Column(db.String(120), nullable=True)
+    # Rendered message text persisted for outbox redelivery (M5).
+    # NULL on legacy rows queued before this column existed.
+    body = db.Column(db.Text, nullable=True)
     # Optional caller-supplied dedupe key (Scheduler Phase B1). NULL for
     # legacy/manual sends; unique when present so a key can be claimed
     # by exactly one row — see send_tenant_message().

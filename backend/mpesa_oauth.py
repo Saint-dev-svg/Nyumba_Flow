@@ -12,6 +12,29 @@ SANDBOX_OAUTH_URL = (
     "https://sandbox.safaricom.co.ke/oauth/v1/generate"
     "?grant_type=client_credentials"
 )
+PRODUCTION_OAUTH_URL = (
+    "https://api.safaricom.co.ke/oauth/v1/generate"
+    "?grant_type=client_credentials"
+)
+
+
+def daraja_environment():
+    """Resolved Daraja environment: 'sandbox' (default) or 'production'.
+
+    Unset means sandbox (preserves historical behavior); any other
+    value is a configuration error. Production requires explicit
+    MPESA_ENVIRONMENT=production plus production credentials.
+    """
+    environment = os.getenv("MPESA_ENVIRONMENT", "sandbox").strip().lower() or "sandbox"
+    if environment not in {"sandbox", "production"}:
+        raise DarajaConfigurationError(
+            "MPESA_ENVIRONMENT must be 'sandbox' or 'production'."
+        )
+    return environment
+
+
+def daraja_oauth_url():
+    return SANDBOX_OAUTH_URL if daraja_environment() == "sandbox" else PRODUCTION_OAUTH_URL
 REQUEST_TIMEOUT_SECONDS = 10
 TOKEN_EXPIRY_SKEW_SECONDS = 60
 MAX_RESPONSE_BYTES = 64 * 1024
@@ -22,7 +45,7 @@ class DarajaOAuthError(RuntimeError):
 
 
 class DarajaConfigurationError(DarajaOAuthError):
-    """Raised when the required sandbox configuration is unavailable."""
+    """Raised when the required Daraja configuration is unavailable."""
 
 
 class DarajaAuthenticationError(DarajaOAuthError):
@@ -46,16 +69,11 @@ _cached_credential_fingerprint = None
 def _read_configuration():
     consumer_key = os.getenv("MPESA_CONSUMER_KEY", "").strip()
     consumer_secret = os.getenv("MPESA_CONSUMER_SECRET", "").strip()
-    environment = os.getenv("MPESA_ENVIRONMENT", "sandbox").strip().lower()
-
     if not consumer_key or not consumer_secret:
         raise DarajaConfigurationError(
             "MPESA_CONSUMER_KEY and MPESA_CONSUMER_SECRET must be configured."
         )
-    if environment != "sandbox":
-        raise DarajaConfigurationError(
-            "The Daraja OAuth client currently supports the sandbox environment only."
-        )
+    daraja_environment()  # validates MPESA_ENVIRONMENT
     return consumer_key, consumer_secret
 
 
@@ -106,7 +124,7 @@ def _request_access_token(consumer_key, consumer_secret):
         f"{consumer_key}:{consumer_secret}".encode("utf-8")
     ).decode("ascii")
     request = Request(
-        SANDBOX_OAUTH_URL,
+        daraja_oauth_url(),
         headers={"Authorization": f"Basic {basic_credentials}"},
         method="GET",
     )
@@ -135,13 +153,13 @@ def _request_access_token(consumer_key, consumer_secret):
 
 
 def get_access_token_with_source():
-    """Return a sandbox token and whether it was freshly requested or cached."""
+    """Return a Daraja token and whether it was freshly requested or cached."""
     global _cached_token, _cached_token_expires_at
     global _cached_credential_fingerprint
 
     consumer_key, consumer_secret = _read_configuration()
     credential_fingerprint = hashlib.sha256(
-        f"{consumer_key}\0{consumer_secret}".encode("utf-8")
+        f"{consumer_key}\0{consumer_secret}\0{daraja_environment()}".encode("utf-8")
     ).digest()
     with _token_lock:
         now = monotonic()
@@ -165,6 +183,6 @@ def get_access_token_with_source():
 
 
 def get_access_token():
-    """Return a cached, unexpired sandbox OAuth token or request a new one."""
+    """Return a cached, unexpired Daraja OAuth token or request a new one."""
     access_token, _ = get_access_token_with_source()
     return access_token

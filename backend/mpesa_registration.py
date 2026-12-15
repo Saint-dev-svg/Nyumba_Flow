@@ -9,12 +9,22 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from mpesa_oauth import DarajaOAuthError, get_access_token_with_source
+from mpesa_oauth import (
+    DarajaConfigurationError, DarajaOAuthError, daraja_environment,
+    get_access_token_with_source,
+)
 
 
 SANDBOX_REGISTER_URL = (
     "https://sandbox.safaricom.co.ke/mpesa/c2b/v1/registerurl"
 )
+PRODUCTION_REGISTER_URL = (
+    "https://api.safaricom.co.ke/mpesa/c2b/v1/registerurl"
+)
+
+
+def _register_url(environment):
+    return SANDBOX_REGISTER_URL if environment == "sandbox" else PRODUCTION_REGISTER_URL
 REQUEST_TIMEOUT_SECONDS = 10
 MAX_RESPONSE_BYTES = 64 * 1024
 RESPONSE_TYPE = "Completed"
@@ -47,7 +57,7 @@ class DarajaRegistrationError(RuntimeError):
 
 
 class DarajaRegistrationConfigurationError(DarajaRegistrationError):
-    """Raised when sandbox or callback URL configuration is invalid."""
+    """Raised when Daraja or callback URL configuration is invalid."""
 
 
 class DarajaRegistrationAuthenticationError(DarajaRegistrationError):
@@ -388,13 +398,11 @@ def _provider_response(response_body):
 
 
 def _perform_registration(configuration, diagnostics):
-    """Register a property's C2B URLs with Daraja sandbox."""
-    environment = os.getenv("MPESA_ENVIRONMENT", "").strip().lower()
-    if environment != "sandbox":
-        raise DarajaRegistrationConfigurationError(
-            "C2B URL registration is sandbox-only; MPESA_ENVIRONMENT must be "
-            "set to sandbox."
-        )
+    """Register a property's C2B URLs with Daraja (sandbox or production)."""
+    try:
+        environment = daraja_environment()
+    except DarajaConfigurationError as error:
+        raise DarajaRegistrationConfigurationError(str(error)) from None
 
     validation_url, confirmation_url = _callback_urls(configuration.id)
     _validate_callback_urls(validation_url, confirmation_url)
@@ -417,11 +425,11 @@ def _perform_registration(configuration, diagnostics):
     except DarajaOAuthError:
         diagnostics["oauth_status"] = "failed"
         raise DarajaRegistrationAuthenticationError(
-            "Daraja sandbox authentication failed."
+            "Daraja authentication failed."
         ) from None
 
     request = Request(
-        SANDBOX_REGISTER_URL,
+        _register_url(environment),
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {access_token}",
@@ -497,7 +505,7 @@ def _perform_registration(configuration, diagnostics):
     )
     return {
         "success": succeeded,
-        "environment": "sandbox",
+        "environment": environment,
         "configuration_id": configuration.id,
         "business_shortcode": configuration.business_shortcode,
         "validation_url": validation_url,

@@ -145,9 +145,24 @@ def test_missing_credentials_fail_without_request(monkeypatch):
     assert not urlopen_called
 
 
-def test_non_sandbox_environment_is_rejected(monkeypatch):
+def test_production_environment_uses_production_oauth_url(monkeypatch):
     set_valid_credentials(monkeypatch)
     monkeypatch.setenv("MPESA_ENVIRONMENT", "production")
+    seen = {}
+
+    def fake_urlopen(request, timeout):
+        seen["url"] = request.full_url
+        return FakeResponse(json.dumps(
+            {"access_token": "prod-token", "expires_in": 3600}).encode())
+
+    monkeypatch.setattr(mpesa_oauth, "urlopen", fake_urlopen)
+    assert mpesa_oauth.get_access_token() == "prod-token"
+    assert seen["url"].startswith("https://api.safaricom.co.ke/oauth/v1/generate")
+
+
+def test_invalid_environment_is_rejected(monkeypatch):
+    set_valid_credentials(monkeypatch)
+    monkeypatch.setenv("MPESA_ENVIRONMENT", "staging")
 
     with pytest.raises(mpesa_oauth.DarajaConfigurationError):
         mpesa_oauth.get_access_token()
