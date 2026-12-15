@@ -253,8 +253,13 @@ def test_subscription_void_pay_and_duplicate_reference_rejected(app):
             bad = client.post(f"/api/billing/subscription/invoices/{void_inv.id}/pay",
                               headers=headers, json={"amount": "50.00", "reference": "QKVOID1"})
             assert bad.status_code == 409
-            ok = client.post(f"/api/billing/subscription/invoices/{open_inv.id}/pay",
-                             headers=headers, json={"amount": "50.00", "reference": "QKOPEN1"})
+            # M7: typed reference alone cannot activate (no verified callback).
+            unverified = client.post(f"/api/billing/subscription/invoices/{open_inv.id}/pay",
+                                     headers=headers, json={"reference": "QKOPEN1"})
+            assert unverified.status_code == 409
+            ref = f"QKOPEN1-{uuid.uuid4().hex[:8]}"
+            ok = client.post(f"/api/billing/subscription/invoices/{open_inv.id}/reconcile",
+                             headers=headers, json={"amount": "50.00", "reference": ref})
             assert ok.status_code == 200
             # Second invoice reusing the reference is refused (create another open one).
             third = SubscriptionInvoice(
@@ -262,6 +267,6 @@ def test_subscription_void_pay_and_duplicate_reference_rejected(app):
                 units_billed=1, amount_due=Decimal("50.00"), status="open", due_date=date(2026, 6, 30))
             db.session.add(third)
             db.session.commit()
-            dup = client.post(f"/api/billing/subscription/invoices/{third.id}/pay",
-                              headers=headers, json={"amount": "50.00", "reference": "QKOPEN1"})
+            dup = client.post(f"/api/billing/subscription/invoices/{third.id}/reconcile",
+                              headers=headers, json={"amount": "50.00", "reference": ref})
             assert dup.status_code == 409

@@ -21,6 +21,7 @@ from billing_settings import billing_settings_bp
 from billing import billing_bp
 from messaging import messaging_bp
 from operations import operations_bp
+from platform_callbacks import platform_callbacks_bp
 from tenant_portal import tenant_portal_bp
 from utility_billing import utility_billing_bp
 
@@ -98,6 +99,7 @@ def create_app(test_config=None):
     app.register_blueprint(tenant_portal_bp)
     app.register_blueprint(operations_bp)
     app.register_blueprint(billing_bp)
+    app.register_blueprint(platform_callbacks_bp)
     @app.get("/api/health")
     def health_check():
         return jsonify({

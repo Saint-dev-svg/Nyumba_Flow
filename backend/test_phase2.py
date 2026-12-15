@@ -199,13 +199,18 @@ def test_subscription_generate_pay_and_grace_block(app, ctx):
         inv = gen.get_json()["invoice"]
         assert inv["units_billed"] >= 1
         assert Decimal(inv["amount_due"]) == Decimal(inv["units_billed"] * 50)
-        wrong = client.post(f"/api/billing/subscription/invoices/{inv['id']}/pay",
-                            headers=ctx["headers"], json={"amount": "1.00"})
-        assert wrong.status_code == 409
-        paid = client.post(f"/api/billing/subscription/invoices/{inv['id']}/pay",
-                           headers=ctx["headers"], json={"amount": inv["amount_due"], "reference": "QKSUB1"})
+        # M7: typed reference alone no longer activates — a verified
+        # Daraja callback must exist first (claim), or the audited
+        # manual reconciliation path must be used.
+        unverified = client.post(f"/api/billing/subscription/invoices/{inv['id']}/pay",
+                                 headers=ctx["headers"], json={"reference": "QKSUB1"})
+        assert unverified.status_code == 409
+        assert "not verified" in unverified.get_json()["error"]
+        paid = client.post(f"/api/billing/subscription/invoices/{inv['id']}/reconcile",
+                           headers=ctx["headers"], json={"amount": inv["amount_due"], "reference": f"QKSUB1-{uuid.uuid4().hex[:8]}", "note": "pilot manual"})
         assert paid.status_code == 200
         assert paid.get_json()["subscription"]["status"] == "active"
+        assert paid.get_json()["invoice"]["payment_verified"] is False
 
     # Expired past-due beyond grace blocks landlord endpoints
     with app.app_context():

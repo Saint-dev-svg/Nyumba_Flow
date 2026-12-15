@@ -35,6 +35,8 @@ JOB_SCHEDULE = [
     ("message-outbox", time(0, 0), "today"),
     ("monthly-drafts", time(0, 5), "today"),
     ("subscription-invoices", time(0, 10), "month_start"),
+    ("subscription-lifecycle", time(0, 15), "today"),
+    ("subscription-dunning", time(9, 30), "today"),
     ("rent-due-reminders", time(8, 0), "today"),
     ("arrears-reminders", time(9, 0), "today"),
 ]

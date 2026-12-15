@@ -34,7 +34,8 @@ from messaging import (
     send_rent_due_reminders_for_landlord,
     weekly_overdue_reminder_key,
 )
-from models import ScheduledJobRun, Subscription, User
+from mailer import send_email
+from models import MessageLog, ScheduledJobRun, Subscription, SubscriptionInvoice, User
 from utility_billing import generate_monthly_drafts_for_landlord
 
 
@@ -283,3 +284,109 @@ def run_registered_job(job_name, scheduled_for):
 def _message_outbox_job(business_date):
     """Flush queued messages (provider configured after they queued)."""
     return flush_queued_messages(limit=100)
+
+
+@register_job("subscription-lifecycle")
+def _subscription_lifecycle_job(business_date):
+    """Period-end cancellation + past_due transitions (M7 Stage C).
+
+    Idempotent: only actual transitions are written/audited. Gate
+    enforcement stays date-based in authorization.py; this keeps the
+    stored status truthful for reporting.
+    """
+    from datetime import datetime, timezone
+    counts = {"cancelled": 0, "past_due": 0}
+    for sub in Subscription.query.order_by(Subscription.id).all():
+        changed = False
+        if (
+            sub.cancel_at_period_end and sub.status != "cancelled"
+            and sub.current_period_end is not None
+            and sub.current_period_end.date() <= business_date
+        ):
+            sub.status = "cancelled"
+            sub.cancelled_at = sub.current_period_end
+            sub.cancel_at_period_end = False
+            counts["cancelled"] += 1
+            changed = True
+        elif (
+            sub.status == "active" and sub.current_period_end is not None
+            and sub.current_period_end.date() < business_date
+            and SubscriptionInvoice.query.filter_by(
+                subscription_id=sub.id, status="open").first() is not None
+        ):
+            sub.status = "past_due"
+            counts["past_due"] += 1
+            changed = True
+        if changed:
+            from models import record_audit
+            record_audit(sub.landlord_id, sub.landlord_id, "subscription_lifecycle_transition",
+                         "subscription", sub.id, {"status": sub.status})
+            db.session.commit()
+    return counts
+
+
+@register_job("subscription-dunning")
+def _subscription_dunning_job(business_date):
+    """Email landlords about due-soon/overdue subscription invoices (M7).
+
+    Weekly-cycle idempotency keys (subdun:{sub}:{invoice}:{anchor});
+    failed deliveries retry the same row on the next run; sent/queued
+    rows are terminal for their cycle. One commit per invoice.
+    """
+    from datetime import timedelta
+    counts = {"messages": 0, "sent": 0, "queued": 0, "failed": 0, "skipped": 0}
+    subs = Subscription.query.filter(Subscription.status != "cancelled").order_by(Subscription.id).all()
+    for sub in subs:
+        landlord = db.session.get(User, sub.landlord_id)
+        if landlord is None or not landlord.email:
+            counts["skipped"] += 1
+            continue
+        open_invoices = (
+            SubscriptionInvoice.query.filter_by(subscription_id=sub.id, status="open")
+            .order_by(SubscriptionInvoice.due_date).all()
+        )
+        for inv in open_invoices:
+            delta = (inv.due_date - business_date).days
+            if delta < 0:
+                cycle = (-delta) // 7
+                anchor = inv.due_date + timedelta(days=cycle * 7)
+                template = "subscription_past_due"
+                subject = "NyumbaFlow subscription payment overdue"
+            elif delta <= 3:
+                anchor = inv.due_date
+                template = "subscription_reminder"
+                subject = "NyumbaFlow subscription payment due soon"
+            else:
+                continue
+            key = f"subdun:{sub.id}:{inv.id}:{anchor.isoformat()}"
+            existing = MessageLog.query.filter_by(idempotency_key=key).first()
+            if existing is not None and existing.status != "failed":
+                counts["skipped"] += 1
+                continue
+            body = (
+                f"Invoice {inv.id} for KES {inv.amount_due} "
+                f"({inv.period_start} to {inv.period_end}), due {inv.due_date}. "
+                f"Pay via the platform PayBill using payment code {inv.payment_code}."
+            )
+            log = existing or MessageLog(
+                landlord_id=sub.landlord_id, tenant_id=None, channel="email",
+                template=template, recipient=landlord.email, status="queued",
+                idempotency_key=key, body=body,
+            )
+            if existing is None:
+                db.session.add(log)
+            try:
+                from sqlalchemy.exc import IntegrityError as _IE
+                with db.session.begin_nested():
+                    db.session.flush()
+            except _IE:
+                db.session.rollback()
+                counts["skipped"] += 1
+                continue
+            sent = send_email(landlord.email, subject, body)
+            log.status = "sent" if sent else "queued"
+            log.error = None if sent else "SMTP not configured; queued for retry."
+            counts["messages"] += 1
+            counts[log.status] += 1
+            db.session.commit()
+    return counts

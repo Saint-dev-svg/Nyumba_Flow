@@ -7,7 +7,9 @@ export default function SubscriptionPage() {
   const [message, setMessage] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
-  const [payReference, setPayReference] = useState('')
+  const [claimReference, setClaimReference] = useState('')
+  const [reconcileReference, setReconcileReference] = useState('')
+  const [reconcileNote, setReconcileNote] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -26,39 +28,23 @@ export default function SubscriptionPage() {
     return () => { current = false }
   }, [])
 
-  async function payInvoice(inv) {
+  async function act(path, body, successMessage) {
     setBusy(true)
     try {
-      await apiRequest(`/api/billing/subscription/invoices/${inv.id}/pay`, {
-        method: 'POST', authenticated: true,
-        body: { amount: inv.amount_due, reference: payReference.trim() || undefined },
-      })
-      setMessage('Payment recorded.')
-      setPayReference('')
+      await apiRequest(path, { method: 'POST', authenticated: true, body })
+      setMessage(successMessage)
+      setError('')
       await load()
     } catch (err) {
-      setError(err.message || 'Could not record payment.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function generate() {
-    setBusy(true)
-    try {
-      await apiRequest('/api/billing/subscription/invoices/generate', {
-        method: 'POST', authenticated: true, body: {},
-      })
-      setMessage('Invoice generated for this month.')
-      await load()
-    } catch (err) {
-      setError(err.message || 'Could not generate invoice.')
+      setError(err.message || 'Action failed.')
     } finally {
       setBusy(false)
     }
   }
 
   const sub = data?.subscription
+  const instructions = data?.payment_instructions
+  const openInvoices = (data?.invoices || []).filter((inv) => inv.status === 'open')
 
   return (
     <section className="management-page" aria-labelledby="subscription-heading">
@@ -77,24 +63,110 @@ export default function SubscriptionPage() {
             Status: <strong>{sub.status}</strong> · KES {sub.price_per_unit}/unit/month ·{' '}
             {sub.billable_units} billable unit(s)
           </p>
-          <button type="button" onClick={generate} disabled={busy}>Generate this month&apos;s invoice</button>
-          <h3>Invoices</h3>
+          {sub.status === 'past_due' && (
+            <p role="alert">
+              Payment overdue — access is restricted after the grace period. Pay an open invoice to restore access.
+            </p>
+          )}
+          {sub.status === 'cancelled' && (
+            <p role="alert">This subscription is cancelled. Reactivate to resume.</p>
+          )}
+          {sub.cancel_at_period_end && sub.status !== 'cancelled' && (
+            <p>Subscription will cancel at the end of the current period ({sub.current_period_end}).</p>
+          )}
+
+          <div>
+            <button type="button" disabled={busy} onClick={() => act('/api/billing/subscription/invoices/generate', {}, 'Invoice generated for this month.')}>
+              Generate this month&apos;s invoice
+            </button>{' '}
+            {sub.status === 'cancelled' || sub.cancel_at_period_end ? (
+              <button type="button" disabled={busy} onClick={() => act('/api/billing/subscription/reactivate', {}, 'Subscription reactivated.')}>
+                Reactivate subscription
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  if (window.confirm('Cancel at the end of the current period? You keep access until then.')) {
+                    await act('/api/billing/subscription/cancel', {}, 'Subscription will cancel at period end.')
+                  }
+                }}
+              >
+                Cancel subscription
+              </button>
+            )}
+          </div>
+
+          {instructions?.platform_paybill_shortcode && (
+            <section aria-labelledby="pay-instructions-heading">
+              <h3 id="pay-instructions-heading">How to pay</h3>
+              <p>
+                Send the exact invoice amount via M-Pesa PayBill <strong>{instructions.platform_paybill_shortcode}</strong>{' '}
+                using the invoice&apos;s payment code (shown below) as the account reference, then claim the payment
+                with the M-Pesa transaction code below. Only a Safaricom-verified callback activates your plan.
+              </p>
+            </section>
+          )}
+
+          {openInvoices.length > 0 && (
+            <section aria-labelledby="claim-heading">
+              <h3 id="claim-heading">Verify a payment</h3>
+              <p>Enter the M-Pesa transaction code for an open invoice. It is checked against Safaricom&apos;s callback — a typed reference alone never activates anything.</p>
+              <label>Transaction code{' '}
+                <input aria-label="M-Pesa transaction code" value={claimReference}
+                  onChange={(e) => setClaimReference(e.target.value)} placeholder="e.g. QK123ABC" />
+              </label>{' '}
+              <button
+                type="button"
+                disabled={busy || !claimReference.trim()}
+                onClick={() => act(
+                  `/api/billing/subscription/invoices/${openInvoices[0].id}/pay`,
+                  { reference: claimReference.trim() },
+                  'Payment verified and recorded.',
+                )}
+              >
+                Claim verified payment
+              </button>
+              <details>
+                <summary>Payment not showing as verified? Manual reconciliation</summary>
+                <p>For pilot operations only: records a payment without Daraja verification. It will be labelled “Manually reconciled — not Daraja verified”.</p>
+                <label>Reference{' '}
+                  <input aria-label="Manual reconciliation reference" value={reconcileReference}
+                    onChange={(e) => setReconcileReference(e.target.value)} />
+                </label>{' '}
+                <label>Note{' '}
+                  <input aria-label="Reconciliation note" value={reconcileNote}
+                    onChange={(e) => setReconcileNote(e.target.value)} />
+                </label>{' '}
+                <button
+                  type="button"
+                  disabled={busy || !reconcileReference.trim()}
+                  onClick={async () => {
+                    await act(
+                      `/api/billing/subscription/invoices/${openInvoices[0].id}/reconcile`,
+                      { amount: openInvoices[0].amount_due, reference: reconcileReference.trim(), note: reconcileNote.trim() || undefined },
+                      'Manually reconciled (not Daraja verified).',
+                    )
+                    setReconcileReference('')
+                    setReconcileNote('')
+                  }}
+                >
+                  Record manual reconciliation
+                </button>
+              </details>
+            </section>
+          )}
+
+          <h3>Payment history</h3>
           {(data.invoices || []).length === 0 && <p>No subscription invoices yet.</p>}
           {(data.invoices || []).map((inv) => (
             <p key={inv.id}>
               {inv.period_start} to {inv.period_end}: KES {inv.amount_due} ({inv.status})
-              {inv.status === 'open' && (
-                <>
-                  {' — after paying via the NyumbaFlow PayBill, record the M-Pesa reference: '}
-                  <input
-                    aria-label={`Payment reference for invoice ${inv.id}`}
-                    value={payReference}
-                    onChange={(e) => setPayReference(e.target.value)}
-                    placeholder="M-Pesa reference"
-                  />{' '}
-                  <button type="button" disabled={busy} onClick={() => payInvoice(inv)}>Record payment</button>
-                </>
-              )}
+              {inv.payment_code && <> · Payment code <strong>{inv.payment_code}</strong></>}
+              {inv.status === 'paid' && inv.payment_verified && <> · <strong>Daraja verified</strong> ({inv.reference})</>}
+              {inv.status === 'paid' && !inv.payment_verified && <> · <strong>Manually reconciled — not Daraja verified</strong> ({inv.reference})</>}
+              {inv.paid_at && <> · Paid {inv.paid_at}</>}
             </p>
           ))}
         </>

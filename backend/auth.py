@@ -108,10 +108,7 @@ def register():
         # billing endpoints (authorization.subscription_allows).
         import os as _os
         from decimal import Decimal as _Decimal
-        try:
-            trial_price = _Decimal(_os.getenv("SUBSCRIPTION_PRICE_PER_UNIT_KES", "50"))
-        except Exception:
-            trial_price = _Decimal("50")
+        trial_price = _Decimal(_os.getenv("SUBSCRIPTION_PRICE_PER_UNIT_KES", "50"))
         db.session.add(Subscription(
             landlord_id=user.id, status="trial", price_per_unit=trial_price,
             trial_ends_at=datetime.now(timezone.utc) + timedelta(days=14),

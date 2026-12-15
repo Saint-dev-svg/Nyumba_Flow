@@ -229,6 +229,15 @@ def _parse_ip_list(raw):
     return addresses
 
 
+def _platform_amount(value):
+    """Strict positive Decimal amount for platform callbacks (M7)."""
+    errors = []
+    amount = _provider_amount(value, errors)
+    if errors or amount is None:
+        raise ValueError("invalid amount")
+    return amount
+
+
 def _callback_is_verified():
     """Verify a Daraja callback source.
 

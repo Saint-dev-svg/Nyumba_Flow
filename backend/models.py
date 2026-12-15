@@ -980,6 +980,9 @@ class Subscription(db.Model):
     price_per_unit = db.Column(db.Numeric(12, 2), nullable=False, default=50)
     trial_ends_at = db.Column(db.DateTime(timezone=True), nullable=True)
     current_period_end = db.Column(db.DateTime(timezone=True), nullable=True)
+    # M7 lifecycle: cancel-at-period-end flag + when cancellation took effect
+    cancel_at_period_end = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
+    cancelled_at = db.Column(db.DateTime(timezone=True), nullable=True)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
     updated_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
@@ -1002,12 +1005,21 @@ class SubscriptionInvoice(db.Model):
     due_date = db.Column(db.Date, nullable=False)
     paid_at = db.Column(db.DateTime(timezone=True), nullable=True)
     reference = db.Column(db.String(100), nullable=True)
+    # M7: price snapshot at generation (NULL = pre-M7 invoice), the
+    # printed PayBill account code, and how payment was evidenced.
+    # payment_verified is True ONLY for Daraja-callback-verified
+    # payments — manual reconciliation always stores False.
+    price_per_unit = db.Column(db.Numeric(12, 2), nullable=True)
+    payment_code = db.Column(db.String(32), nullable=True, unique=True, index=True)
+    payment_method = db.Column(db.String(30), nullable=True)
+    payment_verified = db.Column(db.Boolean, nullable=False, default=False, server_default="false")
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
 
     subscription = db.relationship("Subscription")
 
     __table_args__ = (
         UniqueConstraint("subscription_id", "period_start", "period_end", name="uq_subscription_invoice_period"),
+        UniqueConstraint("reference", name="uq_subscription_invoice_reference"),
         CheckConstraint("status IN ('open', 'paid', 'void')", name="ck_subscription_invoice_status"),
         CheckConstraint("amount_due >= 0", name="ck_subscription_invoice_amount_nonnegative"),
         CheckConstraint("units_billed >= 0", name="ck_subscription_invoice_units_nonnegative"),
@@ -1051,4 +1063,44 @@ class ScheduledJobRun(db.Model):
             "ix_scheduled_job_runs_status_started",
             "status", "started_at",
         ),
+    )
+
+
+class SubscriptionPaymentCallback(db.Model):
+    """Verified-inbox row for NyumbaFlow's OWN platform PayBill (M7).
+
+    Deliberately separate from landlord MpesaCallbackTransaction:
+    platform subscription receipts must never allocate to rent invoices.
+    A row here is provider evidence; activation happens on claim.
+    """
+
+    __tablename__ = "subscription_payment_callbacks"
+
+    id = db.Column(db.Integer, primary_key=True)
+    provider = db.Column(db.String(30), nullable=False, default="safaricom")
+    provider_transaction_id = db.Column(db.String(100), nullable=False)
+    business_shortcode = db.Column(db.String(20), nullable=True)
+    account_reference = db.Column(db.String(100), nullable=True)
+    amount = db.Column(db.Numeric(12, 2), nullable=True)
+    currency = db.Column(db.String(3), nullable=True, default="KES")
+    subscription_invoice_id = db.Column(
+        db.Integer, db.ForeignKey("subscription_invoices.id", ondelete="RESTRICT"),
+        nullable=True, index=True,
+    )
+    status = db.Column(db.String(20), nullable=False, default="received")
+    exception_reason = db.Column(db.Text, nullable=True)
+    provider_metadata = db.Column("metadata", db.JSON, nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    processed_at = db.Column(db.DateTime(timezone=True), nullable=True)
+
+    subscription_invoice = db.relationship("SubscriptionInvoice")
+
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_transaction_id", name="uq_sub_callback_provider_txn"),
+        CheckConstraint(
+            "status IN ('received', 'matched', 'exception', 'processed', 'rejected')",
+            name="ck_sub_callback_status",
+        ),
+        CheckConstraint("amount IS NULL OR amount > 0", name="ck_sub_callback_amount_positive"),
+        Index("ix_sub_callback_status_created", "status", "created_at"),
     )

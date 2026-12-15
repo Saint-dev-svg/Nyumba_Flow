@@ -56,9 +56,11 @@ def test_due_occurrences_each_window():
         ("message-outbox", day),
         ("monthly-drafts", day),
         ("subscription-invoices", date(2026, 3, 1)),
+        ("subscription-lifecycle", day),
         ("rent-due-reminders", day),
         ("arrears-reminders", day),
     ]
+    assert ("subscription-dunning", day) in names(at(day, 9, 30))
     assert ("rent-due-reminders", day) not in names(at(day, 7, 59))
     assert ("rent-due-reminders", day) in names(at(day, 8, 0))
 
@@ -151,8 +153,10 @@ def test_monthly_drafts_landlord_failure_fails_occurrence_then_retry(app, monkey
 def test_run_once_cli(app, monkeypatch, capsys):
     monkeypatch.setattr(app_module, "create_app", lambda *a, **k: app)
     monkeypatch.setattr(scheduler_jobs, "_landlord_ids", lambda: [])
-    cli_date = (date(2200, 4, 15) + timedelta(days=uuid.uuid4().int % 300)).isoformat()
-    rc = main(["run-once", "monthly-drafts", "--date", cli_date])
+    cli_day = date(2200, 4, 15) + timedelta(days=uuid.uuid4().int % 300)
+    with app.app_context():
+        _clear_occurrence("monthly-drafts", cli_day)
+    rc = main(["run-once", "monthly-drafts", "--date", cli_day.isoformat()])
     assert rc == 0
     out = capsys.readouterr().out
     assert '"monthly-drafts"' in out and '"outcome": "succeeded"' in out
