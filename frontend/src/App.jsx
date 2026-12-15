@@ -4553,7 +4553,9 @@ function DashboardShell({ user }) {
 function AuthenticatedApp() {
   const { user } = useAuth()
   const params = new URLSearchParams(window.location.search)
-  if (params.get('token') && window.location.pathname.includes('tenant-portal')) {
+  let storedTenantToken = ''
+  try { storedTenantToken = window.sessionStorage.getItem('nyumbaflow.tenant_token') || '' } catch { storedTenantToken = '' }
+  if ((params.get('token') || storedTenantToken) && window.location.pathname.includes('tenant-portal')) {
     return <TenantPortal />
   }
   return user ? <DashboardShell user={user} /> : <LoginScreen />

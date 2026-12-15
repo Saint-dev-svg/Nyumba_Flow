@@ -4219,3 +4219,9 @@ button.nav-item {
 @media (max-width: 1240px) {
   .invoice-charge-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* Tenant portal (Stage G) */
+.tenant-portal { max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
+.tenant-portal section { margin-top: var(--space-6); }
+.tenant-portal ul { padding-left: var(--space-5); }
+.tenant-portal li { margin-bottom: var(--space-2); }

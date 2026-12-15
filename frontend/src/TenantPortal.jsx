@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react'
+import { formatKes } from './lib/money.js'
+
+const TENANT_TOKEN_KEY = 'nyumbaflow.tenant_token'
 
 function tenantRequest(path, token) {
   return fetch(path, { headers: { 'X-Tenant-Token': token } }).then(async (res) => {
@@ -9,7 +12,14 @@ function tenantRequest(path, token) {
 }
 
 export default function TenantPortal() {
-  const [token] = useState(() => new URLSearchParams(window.location.search).get('token') || '')
+  const [token] = useState(() => {
+    const fromUrl = new URLSearchParams(window.location.search).get('token')
+    if (fromUrl) return fromUrl
+    try { return window.sessionStorage.getItem(TENANT_TOKEN_KEY) || '' } catch { return '' }
+  })
+  const [retryCount, setRetryCount] = useState(0)
+  const [copiedKey, setCopiedKey] = useState('')
+  const [partialError, setPartialError] = useState('')
   const [state, setState] = useState(() => token ? { loading: true, error: '', me: null, balance: null, receipts: [], invoices: [], requests: [] } : { loading: false, error: 'No portal token in this link.', me: null, balance: null, receipts: [], invoices: [], requests: [] })
   const [maintTitle, setMaintTitle] = useState('')
   const [maintError, setMaintError] = useState('')
@@ -17,40 +27,76 @@ export default function TenantPortal() {
 
   useEffect(() => {
     if (!token) return
-    // Remove the token from the URL bar/history after reading it once.
-    window.history.replaceState({}, '', window.location.pathname)
+    // Persist for reload-safety, then remove the token from URL/history.
+    try { window.sessionStorage.setItem(TENANT_TOKEN_KEY, token) } catch { /* reload will need the link again */ }
+    if (new URLSearchParams(window.location.search).get('token')) {
+      window.history.replaceState({}, '', window.location.pathname)
+    }
     let current = true
-    Promise.all([
+    Promise.allSettled([
       tenantRequest('/api/tenant-portal/me', token),
       tenantRequest('/api/tenant-portal/balance', token),
       tenantRequest('/api/tenant-portal/receipts', token),
       tenantRequest('/api/tenant-portal/statement', token),
       tenantRequest('/api/tenant-portal/maintenance', token),
-    ])
-      .then(([me, balance, receipts, statement, maintenance]) => {
-        if (current) setState({ loading: false, error: '', me: me.tenant, balance, receipts: receipts.receipts || [], invoices: statement.invoices || [], requests: maintenance.requests || [] })
+    ]).then((results) => {
+      if (!current) return
+      const [meR, balanceR, receiptsR, statementR, maintenanceR] = results
+      if (meR.status === 'rejected') {
+        try { window.sessionStorage.removeItem(TENANT_TOKEN_KEY) } catch { /* best effort */ }
+        setState({ loading: false, error: meR.reason.message, me: null, balance: null, receipts: [], invoices: [], requests: [] })
+        return
+      }
+      const failed = results.slice(1).some((r) => r.status === 'rejected')
+      setPartialError(failed ? 'Some sections could not be loaded. ' : '')
+      setState({
+        loading: false,
+        error: '',
+        me: meR.value.tenant,
+        balance: balanceR.status === 'fulfilled' ? balanceR.value : null,
+        receipts: receiptsR.status === 'fulfilled' ? (receiptsR.value.receipts || []) : [],
+        invoices: statementR.status === 'fulfilled' ? (statementR.value.invoices || []) : [],
+        requests: maintenanceR.status === 'fulfilled' ? (maintenanceR.value.requests || []) : [],
       })
-      .catch((error) => {
-        if (current) setState({ loading: false, error: error.message, me: null, balance: null, receipts: [], invoices: [], requests: [] })
-      })
+    })
     return () => { current = false }
-  }, [token])
+  }, [token, retryCount])
 
   return (
-    <main style={{ maxWidth: 720, margin: '2rem auto', padding: '0 1rem', fontFamily: 'system-ui, sans-serif' }}>
+    <main className="tenant-portal">
       <h1>NyumbaFlow Tenant Portal</h1>
       {state.loading && <p role="status">Loading…</p>}
       {state.error && <p role="alert">{state.error}</p>}
+      {partialError && (
+        <p role="status">
+          {partialError}
+          <button type="button" className="text-button" onClick={() => setRetryCount((c) => c + 1)}>Retry</button>
+        </p>
+      )}
       {state.me && (
         <>
           <p>Hello, {state.me.full_name}</p>
           <section aria-labelledby="balance-heading">
             <h2 id="balance-heading">Balance due</h2>
-            <p><strong>KES {state.balance?.open_balance}</strong></p>
+            <p><strong>{formatKes(state.balance?.open_balance ?? 0)}</strong></p>
             {state.balance?.paybill?.business_shortcode ? (
               <p>
-                Pay via M-Pesa PayBill <strong>{state.balance.paybill.business_shortcode}</strong>,
-                account reference <strong>{state.balance.paybill.account_reference}</strong>.
+                Pay via M-Pesa PayBill <strong>{state.balance.paybill.business_shortcode}</strong>{' '}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={async () => { try { await navigator.clipboard.writeText(state.balance.paybill.business_shortcode); setCopiedKey('shortcode') } catch { /* clipboard unavailable */ } }}
+                >
+                  {copiedKey === 'shortcode' ? 'Copied' : 'Copy'}
+                </button>
+                , account reference <strong>{state.balance.paybill.account_reference}</strong>{' '}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={async () => { try { await navigator.clipboard.writeText(state.balance.paybill.account_reference); setCopiedKey('reference') } catch { /* clipboard unavailable */ } }}
+                >
+                  {copiedKey === 'reference' ? 'Copied' : 'Copy'}
+                </button>.
               </p>
             ) : <p>Contact your landlord for payment details.</p>}
           </section>
@@ -60,7 +106,7 @@ export default function TenantPortal() {
               <ul>
                 {state.invoices.map((inv) => (
                   <li key={inv.invoice_id}>
-                    {inv.purpose} {inv.period_start} to {inv.period_end} — billed KES {inv.billed}, paid KES {inv.paid}, balance KES {inv.balance} (due {inv.due_date})
+                    {inv.purpose} {inv.period_start} to {inv.period_end} — billed {formatKes(inv.billed)}, paid {formatKes(inv.paid)}, balance {formatKes(inv.balance)} (due {inv.due_date})
                   </li>
                 ))}
               </ul>
@@ -110,7 +156,7 @@ export default function TenantPortal() {
               <ul>
                 {state.receipts.map((r) => (
                   <li key={r.payment_id}>
-                    KES {r.amount} — {r.receipt?.receipt_number || 'no receipt'} ({new Date(r.received_at).toLocaleDateString('en-KE')})
+                    {formatKes(r.amount)} — {r.receipt?.receipt_number || 'no receipt'} ({new Date(r.received_at).toLocaleDateString('en-KE')})
                   </li>
                 ))}
               </ul>
