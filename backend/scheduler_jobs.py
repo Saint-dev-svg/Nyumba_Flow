@@ -173,49 +173,75 @@ def _landlord_ids():
 @register_job("monthly-drafts")
 def _monthly_drafts_job(business_date):
     counts = {"landlords": 0, "created": 0, "already_existing": 0, "needs_readings": 0, "failed_landlords": 0}
+    failed_ids = []
     for landlord_id in _landlord_ids():
         counts["landlords"] += 1
         result, error = generate_monthly_drafts_for_landlord(
             landlord_id, business_date=business_date)
         if error or result is None:
             counts["failed_landlords"] += 1
+            failed_ids.append(landlord_id)
             continue
         counts["created"] += result["created_count"]
         counts["already_existing"] += result["already_existing_count"]
         counts["needs_readings"] += result["needs_reading_count"]
+    if failed_ids:
+        # Occurrence must FAIL (retryable next tick), not succeed-and-skip:
+        # per-landlord work is idempotent, so a retry only fills the gaps.
+        raise RuntimeError(f"monthly-drafts failed for landlords: {failed_ids}")
     return counts
 
 
 @register_job("arrears-reminders")
 def _arrears_reminders_job(business_date):
-    counts = {"landlords": 0, "messages": 0, "sent": 0, "queued": 0, "failed": 0, "skipped": 0}
+    counts = {"landlords": 0, "messages": 0, "sent": 0, "queued": 0, "failed": 0, "skipped": 0, "failed_landlords": 0}
+    failed_ids = []
     for landlord_id in _landlord_ids():
         counts["landlords"] += 1
-        logs = send_arrears_reminders_for_landlord(
-            landlord_id, business_date,
-            idempotency_key_for=lambda tenant: f"overdue:{tenant.id}:{business_date.isoformat()}",
-        )
-        db.session.commit()  # small unit: one landlord per transaction
+        try:
+            logs = send_arrears_reminders_for_landlord(
+                landlord_id, business_date,
+                idempotency_key_for=lambda tenant: f"overdue:{tenant.id}:{business_date.isoformat()}",
+            )
+            db.session.commit()  # small unit: one landlord per transaction
+        except Exception:
+            db.session.rollback()
+            counts["failed_landlords"] += 1
+            failed_ids.append(landlord_id)
+            continue
         for log in logs:
             counts["messages"] += 1
             if log.status in counts:
                 counts[log.status] += 1
+    if failed_ids:
+        raise RuntimeError(f"arrears-reminders failed for landlords: {failed_ids}")
     return counts
 
 
 @register_job("subscription-invoices")
 def _subscription_invoices_job(business_date):
-    counts = {"subscriptions": 0, "created": 0, "existing": 0}
+    counts = {"subscriptions": 0, "created": 0, "existing": 0, "failed_subscriptions": 0}
+    failed_ids = []
     subscription_rows = (
         Subscription.query.filter(Subscription.status != "cancelled").order_by(Subscription.id).all()
     )
     for sub in subscription_rows:
         counts["subscriptions"] += 1
-        _inv, created, error = generate_subscription_invoice_for_landlord(
-            sub.landlord_id, business_date)
+        try:
+            _inv, created, error = generate_subscription_invoice_for_landlord(
+                sub.landlord_id, business_date)
+        except Exception:
+            db.session.rollback()
+            counts["failed_subscriptions"] += 1
+            failed_ids.append(sub.id)
+            continue
         if error:
+            counts["failed_subscriptions"] += 1
+            failed_ids.append(sub.id)
             continue
         counts["created" if created else "existing"] += 1
+    if failed_ids:
+        raise RuntimeError(f"subscription-invoices failed for subscriptions: {failed_ids}")
     return counts
 
 
