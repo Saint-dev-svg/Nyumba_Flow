@@ -604,8 +604,8 @@ function PropertiesPage({ onDataChanged }) {
           </div>
           <button className="primary-button compact-button" type="button" onClick={() => setShowUnitForm(true)}>Add unit</button>
         </div>
-        <PayBillSettings key={selectedProperty.id} propertyId={selectedProperty.id} />
         {showUnitForm && <UnitForm propertyId={selectedProperty.id} onCancel={() => setShowUnitForm(false)} onCreated={unitCreated} />}
+        <PayBillSettings key={selectedProperty.id} propertyId={selectedProperty.id} />
         <section className="unit-section" aria-labelledby="unit-list-heading">
           <div className="property-section-heading">
             <h3 id="unit-list-heading">Units</h3>
@@ -866,6 +866,7 @@ function TenantsPage() {
   const [listReload, setListReload] = useState(0)
   const [detailReload, setDetailReload] = useState(0)
   const [showStatement, setShowStatement] = useState(false)
+  const statementRef = useRef(null)
   const [leaseContext, setLeaseContext] = useState({
     loading: false,
     properties: [],
@@ -873,6 +874,10 @@ function TenantsPage() {
     error: '',
   })
   const [leaseContextRetry, setLeaseContextRetry] = useState(0)
+
+  useEffect(() => {
+    if (showStatement) statementRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }, [showStatement])
   const leaseContextCache = useRef(null)
 
   useEffect(() => {
@@ -1137,7 +1142,9 @@ function TenantsPage() {
           </>
         )}
         {showStatement && !isEditing && tenantDetails.tenant && (
-          <TenantStatement tenant={tenantDetails.tenant} onBack={() => setShowStatement(false)} />
+          <div ref={statementRef} tabIndex={-1}>
+            <TenantStatement tenant={tenantDetails.tenant} onBack={() => setShowStatement(false)} />
+          </div>
         )}
       </section>
     )
@@ -1608,19 +1615,22 @@ function LeaseForm({ tenants, properties, units, leases, onCancel, onCreated }) 
           <label htmlFor="lease-unit">Active unit</label>
           <select id="lease-unit" value={unitId} disabled={isSaving || activeUnits.length === 0} required onChange={(event) => setUnitId(event.target.value)}>
             <option value="">Select a unit</option>
-            {activeUnits.map((unit) => {
-              const property = properties.find((item) => item.id === unit.property_id)
-              return <option key={unit.id} value={unit.id}>{property?.name || 'Property'} — Unit {unit.unit_number}</option>
-            })}
+            {properties.filter((property) => activeUnits.some((unit) => unit.property_id === property.id)).map((property) => (
+              <optgroup key={property.id} label={property.name}>
+                {activeUnits.filter((unit) => unit.property_id === property.id).map((unit) => (
+                  <option key={unit.id} value={unit.id}>Unit {unit.unit_number}</option>
+                ))}
+              </optgroup>
+            ))}
           </select>
         </div>
         <div className="field-group">
           <label htmlFor="lease-start-date">Start date</label>
-          <input id="lease-start-date" type="date" value={startDate} disabled={isSaving} required onChange={(event) => setStartDate(event.target.value)} />
+          <input id="lease-start-date" type="date" value={startDate} disabled={isSaving} required aria-describedby={hasOverlap ? 'lease-overlap-warning' : undefined} onChange={(event) => setStartDate(event.target.value)} />
         </div>
         <div className="field-group">
           <label htmlFor="lease-end-date">End date <span className="optional-label">Optional</span></label>
-          <input id="lease-end-date" type="date" min={startDate || undefined} value={endDate} disabled={isSaving} onChange={(event) => setEndDate(event.target.value)} />
+          <input id="lease-end-date" type="date" min={startDate || undefined} value={endDate} disabled={isSaving} aria-describedby={hasOverlap ? 'lease-overlap-warning' : undefined} onChange={(event) => setEndDate(event.target.value)} />
         </div>
         <div className="field-group">
           <label htmlFor="lease-monthly-rent">Agreed monthly rent (KES)</label>
@@ -1628,7 +1638,7 @@ function LeaseForm({ tenants, properties, units, leases, onCancel, onCreated }) 
         </div>
       </div>
       {hasOverlap && (
-        <p className="form-warning" role="status">
+        <p className="form-warning" role="status" id="lease-overlap-warning">
           An active lease overlaps these dates for this unit. The lease can be saved inactive, but the backend will reject activation while the overlap remains.
         </p>
       )}
@@ -1887,7 +1897,7 @@ function LeasesPage() {
                     <strong>{tenant?.full_name || 'Tenant unavailable'}</strong>
                     <span>{property?.name || 'Property unavailable'}{unit ? ` · Unit ${unit.unit_number}` : ''}</span>
                   </span>
-                  <span className="lease-list-dates">{lease.start_date}{lease.end_date ? ` – ${lease.end_date}` : ' – No end date'}</span>
+                  <span className="lease-list-dates">{formatStatementDate(lease.start_date)}{lease.end_date ? ` – ${formatStatementDate(lease.end_date)}` : ' – No end date'}</span>
                   <span className="lease-list-rent">{formatKes(lease.monthly_rent)}<small>monthly</small></span>
                   <span className={`status-pill${lease.is_active ? ' is-active' : ''}`}>{lease.is_active ? 'Active' : 'Inactive'}</span>
                 </button>

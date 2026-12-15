@@ -2718,7 +2718,7 @@ button.nav-item {
   }
 
   .tenant-list-phone {
-    display: none;
+    overflow-wrap: anywhere;
   }
 
   .tenant-detail-card {
