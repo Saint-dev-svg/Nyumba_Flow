@@ -44,17 +44,40 @@ export function clearAccessToken() {
   }
 }
 
-async function tryRefresh() {
+const REQUEST_TIMEOUT_MS = 30000
+
+async function fetchWithTimeout(path, options, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(path, { ...options, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+let refreshPromise = null
+
+function tryRefresh() {
+  // Single-flight: concurrent 401s share one rotation request instead
+  // of racing refresh-token rotation against itself.
+  if (!refreshPromise) {
+    refreshPromise = doRefresh().finally(() => { refreshPromise = null })
+  }
+  return refreshPromise
+}
+
+async function doRefresh() {
   const refreshToken = getRefreshToken()
   if (!refreshToken) return false
   try {
-    const response = await fetch('/api/auth/refresh', {
+    const response = await fetchWithTimeout('/api/auth/refresh', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${refreshToken}`,
       },
-    })
+    }, 15000)
     if (!response.ok) return false
     const result = await response.json()
     if (!result?.access_token) return false
@@ -100,7 +123,7 @@ export async function apiRequest(path, {
     if (token) requestHeaders.set('Authorization', `Bearer ${token}`)
   }
 
-  const doFetch = () => fetch(path, {
+  const doFetch = () => fetchWithTimeout(path, {
     method,
     headers: requestHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),

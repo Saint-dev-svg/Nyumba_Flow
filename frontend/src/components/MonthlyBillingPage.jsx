@@ -1,30 +1,12 @@
 import { useEffect, useState } from 'react'
 import { apiRequest } from '../api/client.js'
-
-function currentBillingMonth() {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-}
-
-function moneyToCents(value) {
-  const text = String(value).trim()
-  if (!/^\d+(?:\.\d{1,2})?$/.test(text)) return null
-  const [whole, fraction = ''] = text.split('.')
-  const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
-  return cents <= 999999999999n ? cents : null
-}
+import { currentBillingMonth, formatKes, moneyToCents } from '../lib/money.js'
 
 function readingToThousandths(value) {
   const text = String(value).trim()
   if (!/^\d+(?:\.\d{1,3})?$/.test(text)) return null
   const [whole, fraction = ''] = text.split('.')
   return BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, '0'))
-}
-
-function formatKes(amount) {
-  const [wholePart = '0', fractionalPart = ''] = String(amount).split('.')
-  const groupedWhole = wholePart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return `KES ${groupedWhole}.${fractionalPart.padEnd(2, '0').slice(0, 2)}`
 }
 
 function MeterReadingAndBillingPanel({

@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { AuthProvider } from './auth/AuthContext.jsx'
 import { useAuth } from './auth/useAuth.js'
 import { apiRequest, getAccessToken } from './api/client.js'
+import { MAX_MONEY_CENTS, centsToMoney, currentBillingMonth, formatKes, moneyToCents } from './lib/money.js'
 import BillingSettingsPage from './BillingSettingsPage.jsx'
+import { PasswordResetForm, RegisterForm } from './AuthForms.jsx'
 import OperationsPage from './OperationsPage.jsx'
 import SubscriptionPage from './SubscriptionPage.jsx'
 import TenantPortal from './TenantPortal.jsx'
@@ -11,11 +13,6 @@ import MonthlyBillingPage, {
 } from './components/MonthlyBillingPage.jsx'
 import './App.css'
 
-function currentBillingMonth() {
-  const now = new Date()
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
-}
-
 function LoginScreen() {
   const { isLoading, sessionError, login } = useAuth()
   const [email, setEmail] = useState('')
@@ -23,6 +20,7 @@ function LoginScreen() {
   const [showPassword, setShowPassword] = useState(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [formError, setFormError] = useState('')
+  const [authView, setAuthView] = useState('login')
 
   async function handleSubmit(event) {
     event.preventDefault()
@@ -70,7 +68,21 @@ function LoginScreen() {
         </div>
 
         <div className="form-panel">
-          {isLoading ? (
+          {!isLoading && authView === 'register' ? (
+            <>
+              <RegisterForm onRegistered={async (regEmail, regPassword) => { await login(regEmail, regPassword) }} />
+              <p className="form-note">
+                <button type="button" className="text-button" onClick={() => setAuthView('login')}>Back to sign in</button>
+              </p>
+            </>
+          ) : !isLoading && authView === 'reset' ? (
+            <>
+              <PasswordResetForm />
+              <p className="form-note">
+                <button type="button" className="text-button" onClick={() => setAuthView('login')}>Back to sign in</button>
+              </p>
+            </>
+          ) : isLoading ? (
             <div className="loading-state" role="status" aria-live="polite">
               <span className="loading-dot" aria-hidden="true" />
               Checking your session…
@@ -136,7 +148,12 @@ function LoginScreen() {
                 </button>
               </form>
 
-              <p className="form-note">Your account details are used only to sign in.</p>
+              <p className="form-note">
+                No account yet?{' '}
+                <button type="button" className="text-button" onClick={() => setAuthView('register')}>Create one</button>
+                {' · '}
+                <button type="button" className="text-button" onClick={() => setAuthView('reset')}>Forgot password?</button>
+              </p>
             </>
           )}
         </div>
@@ -440,11 +457,14 @@ function UnitForm({ propertyId, onCancel, onCreated }) {
   )
 }
 
-function formatKes(amount) {
-  const [wholePart = '0', fractionalPart = ''] = String(amount).split('.')
-  const groupedWhole = wholePart.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
-  return `KES ${groupedWhole}.${fractionalPart.padEnd(2, '0').slice(0, 2)}`
+function makeAllocationKey() {
+  try {
+    return crypto.randomUUID()
+  } catch {
+    return `alloc-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  }
 }
+
 
 function PropertiesPage({ onDataChanged }) {
   const [properties, setProperties] = useState([])
@@ -1826,20 +1846,6 @@ function localDateString(date) {
   return `${year}-${month}-${day}`
 }
 
-const MAX_MONEY_CENTS = 999999999999n
-
-function moneyToCents(value) {
-  const text = String(value).trim()
-  if (!/^\d+(?:\.\d{1,2})?$/.test(text)) return null
-  const [whole, fraction = ''] = text.split('.')
-  const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
-  return cents <= MAX_MONEY_CENTS ? cents : null
-}
-
-function centsToMoney(cents) {
-  return `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
-}
-
 function invoicePaymentProgress(invoice) {
   const total = moneyToCents(invoice.total_amount)
   const paid = moneyToCents(invoice.paid_amount)
@@ -2125,7 +2131,7 @@ function InvoiceForm({ leases, tenants, properties, units, invoices, onCancel, o
   )
 }
 
-function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId }) {
+function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId, onNavigate }) {
   const { data, retry } = useInvoiceWorkspaceData()
   const [invoiceDetails, setInvoiceDetails] = useState({ loading: false, invoice: null, error: '' })
   const [detailRetry, setDetailRetry] = useState(0)
@@ -2162,6 +2168,23 @@ function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId }) {
       setIssueState({ busy: false, error: '' })
     } catch (error) {
       setIssueState({ busy: false, error: error.message || 'Unable to issue this invoice.' })
+    }
+  }
+
+  async function voidInvoice() {
+    if (!invoiceDetails.invoice || invoiceDetails.invoice.status === 'void') return
+    if (!window.confirm('Void this invoice? This cannot be undone.')) return
+    setIssueState({ busy: true, error: '' })
+    try {
+      const result = await apiRequest(`/api/invoices/${encodeURIComponent(invoiceDetails.invoice.id)}/void`, {
+        method: 'POST',
+        authenticated: true,
+      })
+      if (result?.invoice) setInvoiceDetails({ loading: false, invoice: result.invoice, error: '' })
+      retry()
+      setIssueState({ busy: false, error: '' })
+    } catch (error) {
+      setIssueState({ busy: false, error: error.message || 'Unable to void this invoice.' })
     }
   }
 
@@ -2240,10 +2263,15 @@ function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId }) {
               <div className="invoice-payment-progress"><span>Payment progress</span><strong>{invoicePaymentProgress(selectedInvoice)}</strong></div>
             </section>
             {issueState.error && <div className="form-error lease-action-error" role="alert">{issueState.error}</div>}
-            {selectedInvoice.status === 'draft' && (
+            {(selectedInvoice.status === 'draft' || selectedInvoice.status === 'issued') && (
               <div className="lease-actions">
-                <button className="primary-button compact-button" type="button" disabled={issueState.busy} onClick={issueInvoice}>
-                  {issueState.busy ? 'Issuing…' : 'Issue invoice'}
+                {selectedInvoice.status === 'draft' && (
+                  <button className="primary-button compact-button" type="button" disabled={issueState.busy} onClick={issueInvoice}>
+                    {issueState.busy ? 'Issuing…' : 'Issue invoice'}
+                  </button>
+                )}
+                <button className="secondary-button compact-button" type="button" disabled={issueState.busy} onClick={voidInvoice}>
+                  Void invoice
                 </button>
               </div>
             )}
@@ -2261,6 +2289,11 @@ function InvoicesPage({ purpose, selectedInvoiceId, setSelectedInvoiceId }) {
           <h2 id="invoices-page-heading">{invoiceChargeLabel(purpose)} Invoices</h2>
           <p>{purpose === 'rent' ? 'Review rent charges, invoice lifecycle, and payment balances.' : purpose === 'utilities' ? 'Review combined water and garbage charges, breakdowns, and payment balances.' : 'Review other invoice charges, lifecycle, and payment balances.'}</p>
         </div>
+        {onNavigate && (
+          <button className="primary-button compact-button" type="button" onClick={() => onNavigate('Monthly Billing')}>
+            Create invoice
+          </button>
+        )}
       </div>
       {data.loading ? (
         <div className="overview-message" role="status" aria-live="polite"><span className="loading-dot" aria-hidden="true" /> Loading invoices and lease information…</div>
@@ -2571,12 +2604,14 @@ function ArrearsPage() {
   const [reminderState, setReminderState] = useState({ sending: false, message: '', error: '' })
 
   async function sendArrearsReminders() {
+    const scope = propertyId ? 'tenants of the selected property' : 'all tenants with overdue balances'
+    if (!window.confirm(`Send overdue reminders to ${scope}? Tenants reminded in the last 7 days will be skipped.`)) return
     setReminderState({ sending: true, message: '', error: '' })
     try {
       const result = await apiRequest('/api/messaging/arrears-reminders', {
         method: 'POST',
         authenticated: true,
-        body: {},
+        body: propertyId ? { property_id: Number(propertyId) } : {},
       })
       setReminderState({
         sending: false,
@@ -3169,6 +3204,25 @@ function PaymentReceiptView({ paymentId, onBack }) {
         >
           Print Receipt
         </button>
+        <button
+          className="secondary-button compact-button"
+          type="button"
+          disabled={!receipt || receiptState.loading}
+          onClick={async () => {
+            try {
+              const result = await apiRequest(`/api/payments/${encodeURIComponent(paymentId)}/receipt/email`, {
+                method: 'POST',
+                authenticated: true,
+                body: {},
+              })
+              window.alert(result?.sent ? 'Receipt emailed to the tenant.' : 'Receipt email is not configured (SMTP unset) — receipt not sent.')
+            } catch (error) {
+              window.alert(error.message || 'Could not email the receipt.')
+            }
+          }}
+        >
+          Email receipt
+        </button>
       </div>
       {receiptState.loading ? (
         <div className="overview-message" role="status" aria-live="polite">
@@ -3365,7 +3419,7 @@ function PaymentDetailsPage({ paymentId, onBack, onAllocated }) {
     if (allocationIdempotencyRef.current?.fingerprint !== requestFingerprint) {
       allocationIdempotencyRef.current = {
         fingerprint: requestFingerprint,
-        key: crypto.randomUUID(),
+        key: makeAllocationKey(),
       }
     }
 
@@ -4004,9 +4058,9 @@ function MpesaTransactionsPage() {
     <section className="management-page" aria-labelledby="mpesa-inbox-heading">
       <div className="management-page-heading">
         <div>
-          <p className="eyebrow">Unverified callbacks</p>
+          <p className="eyebrow">M-Pesa callbacks</p>
           <h2 id="mpesa-inbox-heading">M-Pesa Transactions Inbox</h2>
-          <p>These are callback inbox records only. They are not confirmed payments and do not affect balances or receipts.</p>
+          <p>Verified callbacks that exactly match an open balance post automatically; others wait here for review. Manual allocation creates the payment and receipt.</p>
         </div>
         <button className="retry-button" type="button" onClick={() => setRetryCount((count) => count + 1)}>Refresh</button>
       </div>
@@ -4018,6 +4072,9 @@ function MpesaTransactionsPage() {
           <option value="matched">Matched</option>
           <option value="exception">Exception</option>
           <option value="processed">Processed</option>
+          <option value="review">Review queue</option>
+          <option value="posted">Posted</option>
+          <option value="rejected">Rejected</option>
         </select>
       </div>
       {selectedTransaction !== null && (
@@ -4057,6 +4114,92 @@ function MpesaTransactionsPage() {
                   <pre>{JSON.stringify(detailState.transaction.metadata, null, 2)}</pre>
                 </div>
               )}
+              <div className="management-form-actions">
+                {detailState.transaction.processing_status === 'review' && (
+                  <>
+                    <button
+                      className="primary-button compact-button"
+                      type="button"
+                      onClick={async () => {
+                        if (!window.confirm('Allocate this payment to the oldest open charges for this lease?')) return
+                        try {
+                          await apiRequest(`/api/mpesa/transactions/${detailState.transaction.id}/allocate`, {
+                            method: 'POST',
+                            authenticated: true,
+                            headers: { 'Idempotency-Key': `ui-allocate-${detailState.transaction.id}` },
+                            body: {},
+                          })
+                          setRetryCount((count) => count + 1)
+                          setDetailRetry((count) => count + 1)
+                        } catch (error) {
+                          window.alert(error.message || 'Allocation failed.')
+                        }
+                      }}
+                    >
+                      Allocate to open charges
+                    </button>
+                    <button
+                      className="secondary-button compact-button"
+                      type="button"
+                      onClick={async () => {
+                        if (!window.confirm('Reject this transaction? This cannot be undone here.')) return
+                        try {
+                          await apiRequest(`/api/mpesa/transactions/${detailState.transaction.id}/reject`, {
+                            method: 'POST', authenticated: true, body: {},
+                          })
+                          setRetryCount((count) => count + 1)
+                          setDetailRetry((count) => count + 1)
+                        } catch (error) {
+                          window.alert(error.message || 'Rejection failed.')
+                        }
+                      }}
+                    >
+                      Reject
+                    </button>
+                  </>
+                )}
+                {detailState.transaction.processing_status === 'exception' && (
+                  <>
+                    <button
+                      className="secondary-button compact-button"
+                      type="button"
+                      onClick={async () => {
+                        const leaseId = window.prompt('Enter the lease ID to assign this payment to:')
+                        if (!leaseId) return
+                        try {
+                          await apiRequest(`/api/mpesa/transactions/${detailState.transaction.id}/assign`, {
+                            method: 'POST', authenticated: true, body: { lease_id: Number(leaseId) },
+                          })
+                          setRetryCount((count) => count + 1)
+                          setDetailRetry((count) => count + 1)
+                        } catch (error) {
+                          window.alert(error.message || 'Assignment failed.')
+                        }
+                      }}
+                    >
+                      Assign to lease…
+                    </button>
+                    <button
+                      className="secondary-button compact-button"
+                      type="button"
+                      onClick={async () => {
+                        if (!window.confirm('Reject this transaction?')) return
+                        try {
+                          await apiRequest(`/api/mpesa/transactions/${detailState.transaction.id}/reject`, {
+                            method: 'POST', authenticated: true, body: {},
+                          })
+                          setRetryCount((count) => count + 1)
+                          setDetailRetry((count) => count + 1)
+                        } catch (error) {
+                          window.alert(error.message || 'Rejection failed.')
+                        }
+                      }}
+                    >
+                      Reject
+                    </button>
+                  </>
+                )}
+              </div>
             </>
           ) : null}
         </section>
@@ -4091,7 +4234,7 @@ function MpesaTransactionsPage() {
                 <div><dt>PayBill</dt><dd>{transaction.business_shortcode || 'Unavailable'}</dd></div>
                 <div><dt>Account reference</dt><dd>{transaction.account_reference || 'Unavailable'}</dd></div>
                 <div><dt>Transaction time</dt><dd>{transaction.provider_transaction_at ? formatStatementDate(transaction.provider_transaction_at, true) : 'Unavailable'}</dd></div>
-                <div><dt>Verification</dt><dd>Unverified</dd></div>
+                <div><dt>Verification</dt><dd>{transaction.verification_status || 'unverified'}</dd></div>
               </dl>
               {transaction.exception_reason && (
                 <p className="mpesa-exception-reason"><strong>Exception:</strong> {transaction.exception_reason}</p>
@@ -4239,11 +4382,11 @@ function DashboardShell({ user }) {
           ) : page === 'Billing Settings' ? (
             <BillingSettingsPage />
           ) : page === 'Rent Invoices' ? (
-            <InvoicesPage purpose="rent" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} />
+            <InvoicesPage purpose="rent" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} onNavigate={navigateTo} />
           ) : page === 'Utilities Invoices' ? (
-            <InvoicesPage purpose="utilities" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} />
+            <InvoicesPage purpose="utilities" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} onNavigate={navigateTo} />
           ) : page === 'Other Invoices' ? (
-            <InvoicesPage purpose="other" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} />
+            <InvoicesPage purpose="other" selectedInvoiceId={selectedInvoiceId} setSelectedInvoiceId={setSelectedInvoiceId} onNavigate={navigateTo} />
           ) : page === 'Payments' ? (
             <PaymentsPage />
           ) : page === 'M-Pesa Transactions Inbox' ? (

@@ -346,3 +346,33 @@ def test_single_manual_unauthorized_and_optout(app, monkeypatch):
             assert skipped.status_code == 201
             assert skipped.get_json()["message"]["status"] == "skipped"
         assert deliver.calls == []
+
+
+def test_manual_arrears_endpoint_property_filter(app, monkeypatch):
+    from flask_jwt_extended import create_access_token
+    deliver = CountingDeliver()
+    monkeypatch.setattr(messaging_module, "_deliver", deliver)
+    with app.app_context():
+        landlord, tenant, lease, inv, _c = make_setup(due=_today_nairobi() - timedelta(days=3))
+        _p2, tenant2, *_ = (None, None)
+        # Second tenant/property via a fresh setup on the same landlord is
+        # complex; instead verify filter scoping + foreign 404 on this one.
+        token = create_access_token(identity=str(landlord.id), additional_claims={"tv": 0})
+        headers = {"Authorization": f"Bearer {token}"}
+        prop_id = inv.lease.unit.property_id
+        from models import Property as _Property
+        other_prop = _Property(owner_id=landlord.id, name=f"Other{uuid.uuid4().hex[:6]}", address="Nairobi")
+        db.session.add(other_prop)
+        db.session.commit()
+        with app.test_client() as client:
+            # Foreign/other empty property: nothing sent (cadence key unused).
+            empty = client.post("/api/messaging/arrears-reminders", headers=headers,
+                                json={"property_id": other_prop.id})
+            assert empty.status_code == 201 and empty.get_json()["count"] == 0
+            # Matching property: sends once.
+            hit = client.post("/api/messaging/arrears-reminders", headers=headers,
+                              json={"property_id": prop_id})
+            assert hit.status_code == 201 and hit.get_json()["count"] == 1
+            foreign = client.post("/api/messaging/arrears-reminders", headers=headers,
+                                  json={"property_id": 999999999})
+            assert foreign.status_code == 404

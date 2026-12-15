@@ -215,7 +215,7 @@ def send_reminder(tenant_id):
     return jsonify({"message": _log_dict(log)}), 201
 
 
-def arrears_reminder_targets(landlord_id, business_date):
+def arrears_reminder_targets(landlord_id, business_date, property_id=None):
     """(tenant, balance) pairs with overdue issued balances for one landlord.
 
     Reusable selection logic (no Flask request/JWT dependence);
@@ -232,7 +232,7 @@ def arrears_reminder_targets(landlord_id, business_date):
         .group_by(Charge.id)
         .subquery()
     )
-    return (
+    query = (
         db.session.query(Tenant, func.coalesce(func.sum(Charge.amount - paid.c.paid), 0))
         .join(Lease, Lease.tenant_id == Tenant.id)
         .join(Invoice, Invoice.lease_id == Lease.id)
@@ -244,11 +244,13 @@ def arrears_reminder_targets(landlord_id, business_date):
                 Invoice.status == "issued", Invoice.due_date < business_date)
         .group_by(Tenant.id)
         .having(func.coalesce(func.sum(Charge.amount - paid.c.paid), 0) > 0)
-        .all()
     )
+    if property_id is not None:
+        query = query.filter(Property.id == property_id)
+    return query.all()
 
 
-def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempotency_key_for=None):
+def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempotency_key_for=None, property_id=None):
     """Send 'overdue' reminders to one landlord's overdue tenants.
 
     Flushes MessageLog rows only — the caller commits (endpoint or,
@@ -260,7 +262,7 @@ def send_arrears_reminders_for_landlord(landlord_id, business_date=None, idempot
     if business_date is None:
         business_date = datetime.now(BUSINESS_TIMEZONE).date()
     logs = []
-    for tenant, balance in arrears_reminder_targets(landlord_id, business_date):
+    for tenant, balance in arrears_reminder_targets(landlord_id, business_date, property_id=property_id):
         key = idempotency_key_for(tenant) if idempotency_key_for else None
         if idempotency_key_for is not None and key is None:
             continue  # cadence gate: already reminded within this cycle
@@ -284,9 +286,22 @@ def send_arrears_reminders():
     if landlord_id is None:
         return jsonify({"error": "An authenticated landlord account is required."}), 403
     business_date = datetime.now(BUSINESS_TIMEZONE).date()
+    body = request.get_json(silent=True) or {}
+    raw_property_id = body.get("property_id") or request.args.get("property_id")
+    property_id = None
+    if raw_property_id is not None:
+        try:
+            property_id = int(raw_property_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "property_id must be a positive integer."}), 400
+        if property_id <= 0:
+            return jsonify({"error": "property_id must be a positive integer."}), 400
+        if Property.query.filter_by(id=property_id, owner_id=landlord_id).first() is None:
+            return jsonify({"error": "Property not found."}), 404
     logs = send_arrears_reminders_for_landlord(
         landlord_id, business_date,
         idempotency_key_for=lambda tenant: weekly_overdue_reminder_key(tenant.id, business_date),
+        property_id=property_id,
     )
     db.session.commit()
     return jsonify({
