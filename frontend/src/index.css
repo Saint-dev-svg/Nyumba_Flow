@@ -52,6 +52,10 @@
   --radius-card: 10px;
   --radius-control: 6px;
   --shadow-panel: 0 14px 38px rgb(20 33 61 / 7%);
+  --shadow-lift: 0 10px 28px rgb(20 33 61 / 10%);
+  --gradient-navy: linear-gradient(180deg, #16294d 0%, #14213d 55%, #0e1a30 100%);
+  --gradient-accent: linear-gradient(135deg, #2e6b4f 0%, #3d9970 100%);
+  --gradient-hero: linear-gradient(135deg, #14213d 0%, #1d3a5f 60%, #2e6b4f 130%);
 }
 
 * {
